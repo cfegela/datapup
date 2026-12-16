@@ -2,6 +2,12 @@ import type { MiddlewareHandler } from 'hono';
 import { verifyAccessToken } from '../auth/jwt';
 import type { AppContext, AuthUser, UserRole } from '../types';
 
+const PASSWORD_CHANGE_EXEMPT_PATHS = new Set([
+  '/api/v1/auth/me',
+  '/api/v1/auth/password',
+  '/api/v1/auth/logout',
+]);
+
 export const authenticate: MiddlewareHandler<AppContext> = async (c, next) => {
   const authHeader = c.req.header('authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -19,17 +25,25 @@ export const authenticate: MiddlewareHandler<AppContext> = async (c, next) => {
   }
 
   const row = await c.env.DB.prepare(
-    `SELECT email, role, organization_id FROM users
+    `SELECT email, role, organization_id, must_change_password FROM users
      WHERE id = ? AND is_active = 1 AND deleted_at IS NULL`
   )
     .bind(claims.userId)
-    .first<{ email: string; role: UserRole; organization_id: string | null }>();
+    .first<{
+      email: string;
+      role: UserRole;
+      organization_id: string | null;
+      must_change_password: number;
+    }>();
 
   if (!row) {
     return c.json({ error: 'invalid or expired token' }, 401);
   }
   if (row.role !== 'system_admin' && !row.organization_id) {
     return c.json({ error: 'invalid or expired token' }, 401);
+  }
+  if (row.must_change_password && !PASSWORD_CHANGE_EXEMPT_PATHS.has(c.req.path)) {
+    return c.json({ error: 'password change required' }, 403);
   }
 
   c.set('user', {

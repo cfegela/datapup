@@ -11,11 +11,39 @@ import {
   requireOrganization,
   requireRole,
 } from '../middleware/auth';
+import { rateLimit } from '../middleware/rateLimit';
 import { evaluateAccountAlerts } from '../services/alerts';
 import type { AlertSeverity, AppContext } from '../types';
 import { isValidUUID, nowIso, parseFiniteNumber, sanitizeString } from '../utils/validation';
 
 const VALID_SEVERITIES: readonly AlertSeverity[] = ['critical', 'high', 'medium', 'low'];
+
+const ALLOWED_RULE_CONFIG_KEYS = new Set([
+  'min_requests',
+  'min_queries',
+  'tier_limit_bytes',
+  'min_increase_pct',
+]);
+
+function validateRuleConfig(raw: unknown): { ok: true; json: string } | { ok: false; error: string } {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { ok: false, error: 'config must be a JSON object' };
+  }
+  const clean: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!ALLOWED_RULE_CONFIG_KEYS.has(k)) {
+      return { ok: false, error: `unsupported config key: ${k}` };
+    }
+    const n = parseFiniteNumber(v);
+    if (n === null || n < 0) {
+      return { ok: false, error: `config.${k} must be a non-negative number` };
+    }
+    clean[k] = n;
+  }
+  return { ok: true, json: JSON.stringify(clean) };
+}
+
+const evaluateLimit = rateLimit({ limit: 30, windowMs: 5 * 60 * 1000 });
 
 export const alertRoutes = new Hono<AppContext>();
 alertRoutes.use('*', authenticate, requireOrganization);
@@ -99,10 +127,12 @@ alertRoutes.put('/rules/:id', requireRole('org_admin'), async (c) => {
 
   const isEnabled =
     body.is_enabled !== undefined ? Boolean(body.is_enabled) : Boolean(existing.is_enabled);
-  const configJson =
-    body.config && typeof body.config === 'object'
-      ? JSON.stringify(body.config)
-      : String(existing.config_json || '{}');
+  let configJson = String(existing.config_json || '{}');
+  if (body.config !== undefined) {
+    const cfgCheck = validateRuleConfig(body.config);
+    if (!cfgCheck.ok) return c.json({ error: cfgCheck.error }, 400);
+    configJson = cfgCheck.json;
+  }
 
   await c.env.DB.prepare(
     `UPDATE alert_rules
@@ -223,7 +253,7 @@ alertRoutes.post('/events/:id/resolve', requireRole('org_admin'), async (c) => {
   return c.json(mapAlertEvent(row!), 200);
 });
 
-alertRoutes.post('/evaluate', requireRole('org_admin'), async (c) => {
+alertRoutes.post('/evaluate', requireRole('org_admin'), evaluateLimit, async (c) => {
   const orgId = organizationIdOf(c.get('user'));
   const { results } = await c.env.DB.prepare(
     `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND is_enabled = 1`

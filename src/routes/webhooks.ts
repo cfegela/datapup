@@ -12,6 +12,7 @@ import {
   requireOrganization,
   requireRole,
 } from '../middleware/auth';
+import { rateLimit } from '../middleware/rateLimit';
 import { dispatchWebhook } from '../services/alerts';
 import type { AlertSeverity, AppContext, WebhookFormat } from '../types';
 import { isValidUUID, nowIso, sanitizeString, validateWebhookUrl } from '../utils/validation';
@@ -209,7 +210,9 @@ webhookRoutes.delete('/:id', requireRole('org_admin'), async (c) => {
   return c.body(null, 204);
 });
 
-webhookRoutes.post('/:id/test', requireRole('org_admin'), async (c) => {
+const webhookTestLimit = rateLimit({ limit: 15, windowMs: 5 * 60 * 1000 });
+
+webhookRoutes.post('/:id/test', requireRole('org_admin'), webhookTestLimit, async (c) => {
   const id = c.req.param('id');
   if (!isValidUUID(id)) return c.json({ error: 'invalid webhook ID' }, 400);
   const orgId = organizationIdOf(c.get('user'));

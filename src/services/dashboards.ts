@@ -96,6 +96,43 @@ export function resolveSeries(
   });
 }
 
+/**
+ * Resolves point-in-time storage/count gauges (e.g., D1 DB size, R2 payload bytes,
+ * R2 object count, DO stored bytes): takes the latest sample per `resource_id`
+ * within each aligned bucket, then sums across distinct resources so wider
+ * timeframes (e.g., 7d with 1h buckets over 15m polls) never 4x inflate gauges.
+ */
+export function resolveGaugeSeries(
+  timeline: number[],
+  stepSec: number,
+  rows: MetricRow[]
+): Array<number | null> {
+  const bucketMap = new Map<number, Map<string, { ts: number; val: number }>>();
+
+  for (const r of rows) {
+    const aligned = Math.floor(r.bucket_ts / stepSec) * stepSec;
+    let resMap = bucketMap.get(aligned);
+    if (!resMap) {
+      resMap = new Map();
+      bucketMap.set(aligned, resMap);
+    }
+    const existing = resMap.get(r.resource_id);
+    if (!existing || r.bucket_ts >= existing.ts) {
+      resMap.set(r.resource_id, { ts: r.bucket_ts, val: r.metric_value });
+    }
+  }
+
+  return timeline.map((ts) => {
+    const resMap = bucketMap.get(ts);
+    if (!resMap || resMap.size === 0) return null;
+    let total = 0;
+    for (const entry of resMap.values()) {
+      total += entry.val;
+    }
+    return total;
+  });
+}
+
 function alignPolledSet(rawTimestamps: number[], stepSec: number): Set<number> {
   const set = new Set<number>();
   for (const ts of rawTimestamps) {
@@ -302,7 +339,10 @@ export async function buildApplicationDashboard(
                 SUM(execution_count) AS execution_count,
                 SUM(rows_read) AS rows_read,
                 SUM(rows_written) AS rows_written,
-                AVG(avg_duration_ms) AS avg_duration_ms,
+                CASE WHEN SUM(execution_count) > 0
+                  THEN SUM(avg_duration_ms * execution_count) / SUM(execution_count)
+                  ELSE AVG(avg_duration_ms)
+                END AS avg_duration_ms,
                 MAX(max_duration_ms) AS max_duration_ms
          FROM d1_slow_queries
          WHERE organization_id = ? AND app_id = ? AND bucket_ts >= ?
@@ -371,14 +411,14 @@ export async function buildApplicationDashboard(
   const d1RowsRead = resolveSeries(fastTimeline, spec.fastStepSec, byMetric('d1', 'rows_read'), fastPolled, 'sum');
   const d1RowsWritten = resolveSeries(fastTimeline, spec.fastStepSec, byMetric('d1', 'rows_written'), fastPolled, 'sum');
   const d1BatchP90 = resolveSeries(fastTimeline, spec.fastStepSec, byMetric('d1', 'query_batch_p90_ms'), fastPolled, 'max', false);
-  const d1DbSize = resolveSeries(slowTimeline, spec.slowStepSec, byMetric('d1', 'database_size_bytes'), slowPolled, 'sum', false);
+  const d1DbSize = resolveGaugeSeries(slowTimeline, spec.slowStepSec, byMetric('d1', 'database_size_bytes'));
 
   // Row 3: R2 (Conditional)
   const r2Resources = resources.filter((r) => r.resource_type === 'r2');
   const hasR2Metrics = metrics.some((m) => m.resource_type === 'r2');
   const r2Visible = r2Resources.length > 0 || hasR2Metrics;
-  const r2Payload = resolveSeries(slowTimeline, spec.slowStepSec, byMetric('r2', 'r2_payload_bytes'), slowPolled, 'sum', false);
-  const r2Objects = resolveSeries(slowTimeline, spec.slowStepSec, byMetric('r2', 'r2_object_count'), slowPolled, 'sum', false);
+  const r2Payload = resolveGaugeSeries(slowTimeline, spec.slowStepSec, byMetric('r2', 'r2_payload_bytes'));
+  const r2Objects = resolveGaugeSeries(slowTimeline, spec.slowStepSec, byMetric('r2', 'r2_object_count'));
   const r2ClassA = resolveSeries(slowTimeline, spec.slowStepSec, byMetric('r2', 'r2_class_a_ops'), slowPolled, 'sum');
   const r2ClassB = resolveSeries(slowTimeline, spec.slowStepSec, byMetric('r2', 'r2_class_b_ops'), slowPolled, 'sum');
   const r2Ingress = resolveSeries(slowTimeline, spec.slowStepSec, byMetric('r2', 'r2_ingress_bytes'), slowPolled, 'sum');
@@ -394,7 +434,7 @@ export async function buildApplicationDashboard(
   const doMemP95 = resolveSeries(fastTimeline, spec.fastStepSec, byMetric('durable_object', 'memory_p95_bytes'), fastPolled, 'max', false);
   const doMemP99 = resolveSeries(fastTimeline, spec.fastStepSec, byMetric('durable_object', 'memory_p99_bytes'), fastPolled, 'max', false);
   const doMemP999 = resolveSeries(fastTimeline, spec.fastStepSec, byMetric('durable_object', 'memory_p999_bytes'), fastPolled, 'max', false);
-  const doStored = resolveSeries(slowTimeline, spec.slowStepSec, byMetric('durable_object', 'do_stored_bytes'), slowPolled, 'sum', false);
+  const doStored = resolveGaugeSeries(slowTimeline, spec.slowStepSec, byMetric('durable_object', 'do_stored_bytes'));
 
   // Row 5: Workers AI (Conditional)
   const aiResources = resources.filter((r) => r.resource_type === 'ai');

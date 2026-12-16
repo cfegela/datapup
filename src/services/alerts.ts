@@ -5,7 +5,7 @@
 import { decryptSecret, signHmacSha256 } from '../crypto/tokenCrypto';
 import { mapAlertRule } from '../db/mappers';
 import type { AlertRule, AlertSeverity, Env, WebhookFormat } from '../types';
-import { nowIso, safeJsonParse } from '../utils/validation';
+import { nowIso, safeJsonParse, validateWebhookUrl } from '../utils/validation';
 
 const SEVERITY_RANK: Record<AlertSeverity, number> = {
   low: 1,
@@ -204,6 +204,7 @@ async function evaluateSingleRule(
     }
   } else if (rule.rule_key === 'd1_storage_warning') {
     const tierLimit = Number(rule.config.tier_limit_bytes ?? 10 * 1024 * 1024 * 1024);
+    const outerAppFilter = rule.app_id ? ' AND m.app_id = ?' : '';
     const { results } = await db
       .prepare(
         `SELECT m.app_id, m.resource_type, m.resource_id, m.metric_name, m.bucket_ts, m.metric_value
@@ -215,10 +216,10 @@ async function evaluateSingleRule(
              AND resource_type = 'd1' AND metric_name = 'database_size_bytes'
            GROUP BY resource_id
          ) latest ON latest.resource_id = m.resource_id AND latest.max_ts = m.bucket_ts
-         WHERE m.organization_id = ? AND m.cf_account_record_id = ?
+         WHERE m.organization_id = ? AND m.cf_account_record_id = ?${outerAppFilter}
            AND m.resource_type = 'd1' AND m.metric_name = 'database_size_bytes'`
       )
-      .bind(...baseBinds, rule.organization_id, cfAccountRecordId)
+      .bind(...baseBinds, ...baseBinds)
       .all<RawMetric>();
 
     for (const row of results) {
@@ -234,6 +235,7 @@ async function evaluateSingleRule(
       });
     }
   } else if (rule.rule_key === 'r2_storage_threshold') {
+    const outerAppFilter = rule.app_id ? ' AND m.app_id = ?' : '';
     const { results } = await db
       .prepare(
         `SELECT m.app_id, m.resource_type, m.resource_id, m.metric_name, m.bucket_ts, m.metric_value
@@ -245,10 +247,10 @@ async function evaluateSingleRule(
              AND resource_type = 'r2' AND metric_name = 'r2_payload_bytes'
            GROUP BY resource_id
          ) latest ON latest.resource_id = m.resource_id AND latest.max_ts = m.bucket_ts
-         WHERE m.organization_id = ? AND m.cf_account_record_id = ?
+         WHERE m.organization_id = ? AND m.cf_account_record_id = ?${outerAppFilter}
            AND m.resource_type = 'r2' AND m.metric_name = 'r2_payload_bytes'`
       )
-      .bind(...baseBinds, rule.organization_id, cfAccountRecordId)
+      .bind(...baseBinds, ...baseBinds)
       .all<RawMetric>();
 
     for (const row of results) {
@@ -264,6 +266,7 @@ async function evaluateSingleRule(
     }
   } else if (rule.rule_key === 'do_memory_leak_creep') {
     const hours = Math.max(2, Math.round(rule.threshold_value));
+    const minIncreasePct = Math.max(0, Number(rule.config.min_increase_pct ?? 5));
     const since = nowSec - (hours + 1) * 3600;
     const { results } = await db
       .prepare(
@@ -293,10 +296,12 @@ async function evaluateSingleRule(
       const sortedHours = Array.from(hourlyMax.keys()).sort((a, b) => a - b);
       let breached = false;
       let latest = 0;
+      let increasePct = 0;
       if (sortedHours.length >= hours) {
         const tail = sortedHours.slice(-hours);
         const vals = tail.map((h) => hourlyMax.get(h)!);
         latest = vals[vals.length - 1];
+        const first = vals[0];
         let strictlyIncreasing = true;
         for (let i = 1; i < vals.length; i++) {
           if (tail[i] - tail[i - 1] !== 3600 || vals[i] <= vals[i - 1]) {
@@ -304,7 +309,8 @@ async function evaluateSingleRule(
             break;
           }
         }
-        breached = strictlyIncreasing;
+        increasePct = first > 0 ? ((latest - first) / first) * 100 : latest > 0 ? 100 : 0;
+        breached = strictlyIncreasing && increasePct >= minIncreasePct;
       }
       findings.push({
         appId,
@@ -312,8 +318,12 @@ async function evaluateSingleRule(
         resourceId,
         breached,
         metricValue: latest,
-        summary: `Durable Object "${resourceId}" P99 memory monotonically increased for ${hours} consecutive hours (now ${(latest / (1024 * 1024)).toFixed(1)} MiB)`,
-        details: { consecutive_hours: hours, latest_memory_p99_bytes: latest },
+        summary: `Durable Object "${resourceId}" P99 memory monotonically increased ${increasePct.toFixed(1)}% over ${hours} consecutive hours (now ${(latest / (1024 * 1024)).toFixed(1)} MiB)`,
+        details: {
+          consecutive_hours: hours,
+          latest_memory_p99_bytes: latest,
+          increase_pct: Number(increasePct.toFixed(1)),
+        },
       });
     }
   } else if (rule.rule_key === 'ai_burn_exceeded') {
@@ -437,12 +447,27 @@ export async function dispatchWebhook(
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const format = (String(webhookRow.format || 'generic') as WebhookFormat);
   const url = String(webhookRow.url);
+  const now = nowIso();
+
+  // Defense-in-depth SSRF check at dispatch time
+  const urlErr = validateWebhookUrl(url);
+  if (urlErr) {
+    await db
+      .prepare(
+        `UPDATE webhooks SET last_status_code = 0, last_error = ?, last_triggered_at = ?, updated_at = ? WHERE id = ?`
+      )
+      .bind(urlErr, now, now, String(webhookRow.id))
+      .run();
+    return { ok: false, status: 0, error: urlErr };
+  }
+
   const body = formatWebhookBody(format, payload);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'User-Agent': 'Datapup-Webhook/1.0',
   };
 
+  // Fail closed when signing secret is configured but cannot be decrypted
   if (webhookRow.secret_encrypted && webhookRow.secret_iv) {
     try {
       const secret = await decryptSecret(
@@ -453,13 +478,28 @@ export async function dispatchWebhook(
       const sig = await signHmacSha256(body, secret);
       headers['X-Datapup-Signature'] = `sha256=${sig}`;
     } catch {
-      // Proceed without signature if decryption fails
+      const msg = 'failed to decrypt webhook signing secret';
+      await db
+        .prepare(
+          `UPDATE webhooks SET last_status_code = 0, last_error = ?, last_triggered_at = ?, updated_at = ? WHERE id = ?`
+        )
+        .bind(msg, now, now, String(webhookRow.id))
+        .run();
+      return { ok: false, status: 0, error: msg };
     }
   }
 
-  const now = nowIso();
   try {
-    const res = await (fetchFn ? fetchFn(url, { method: 'POST', headers, body }) : fetch(url, { method: 'POST', headers, body }));
+    const reqInit: RequestInit = {
+      method: 'POST',
+      headers,
+      body,
+      redirect: 'manual',
+    };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      reqInit.signal = AbortSignal.timeout(5000);
+    }
+    const res = await (fetchFn ? fetchFn(url, reqInit) : fetch(url, reqInit));
     const errText = res.ok ? null : `HTTP ${res.status}`;
     await db
       .prepare(
@@ -517,8 +557,10 @@ export async function evaluateAccountAlerts(
   for (const rule of rules) {
     const findings = await evaluateSingleRule(db, rule, cfAccountRecordId, nowSec);
     const now = nowIso();
+    const seenResourceIds = new Set<string>();
 
     for (const f of findings) {
+      seenResourceIds.add(f.resourceId);
       const openEvent = await db
         .prepare(
           `SELECT id, status FROM alert_events
@@ -625,6 +667,69 @@ export async function evaluateAccountAlerts(
         }
       }
     }
+
+    // Auto-resolve stale open alerts for this rule when traffic/metrics stopped arriving
+    const { results: remainingOpen } = await db
+      .prepare(
+        `SELECT id, resource_type, resource_id FROM alert_events
+         WHERE rule_id = ? AND cf_account_record_id = ? AND status IN ('firing', 'acknowledged')`
+      )
+      .bind(rule.id, cfAccountRecordId)
+      .all<{ id: string; resource_type: string; resource_id: string }>();
+
+    for (const stale of remainingOpen) {
+      if (seenResourceIds.has(stale.resource_id)) continue;
+      await db
+        .prepare(`UPDATE alert_events SET status = 'resolved', resolved_at = ? WHERE id = ?`)
+        .bind(now, stale.id)
+        .run();
+      resolved++;
+
+      for (const wh of webhooks) {
+        const minSev = String(wh.min_severity || 'medium') as AlertSeverity;
+        if (SEVERITY_RANK[rule.severity] >= SEVERITY_RANK[minSev]) {
+          await dispatchWebhook(
+            db,
+            env,
+            wh,
+            {
+              event_type: 'alert.resolved',
+              severity: rule.severity,
+              rule_name: rule.name,
+              summary: `Resolved: ${rule.name} on ${stale.resource_id} (no active breach in window)`,
+              resource_type: stale.resource_type,
+              resource_id: stale.resource_id,
+              metric_value: 0,
+              threshold_value: rule.threshold_value,
+              triggered_at: now,
+            },
+            fetchFn
+          );
+          webhooksSent++;
+        }
+      }
+    }
+  }
+
+  // Auto-resolve open alerts belonging to rules that have since been disabled
+  const disabledNow = nowIso();
+  const { results: disabledOpen } = await db
+    .prepare(
+      `SELECT ae.id
+       FROM alert_events ae
+       JOIN alert_rules ar ON ar.id = ae.rule_id
+       WHERE ae.organization_id = ? AND ae.cf_account_record_id = ?
+         AND ae.status IN ('firing', 'acknowledged') AND ar.is_enabled = 0`
+    )
+    .bind(organizationId, cfAccountRecordId)
+    .all<{ id: string }>();
+
+  for (const row of disabledOpen) {
+    await db
+      .prepare(`UPDATE alert_events SET status = 'resolved', resolved_at = ? WHERE id = ?`)
+      .bind(disabledNow, row.id)
+      .run();
+    resolved++;
   }
 
   return {

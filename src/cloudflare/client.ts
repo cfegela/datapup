@@ -174,6 +174,28 @@ export class CloudflareClient {
     }
   }
 
+  private async restGetAllPages<T>(
+    basePath: string,
+    maxPages = 20
+  ): Promise<{ ok: boolean; items: T[]; error?: string }> {
+    const first = await this.restGet<T[]>(basePath);
+    if (!first.ok) return { ok: false, items: [], error: first.error };
+    const items: T[] = Array.isArray(first.data?.result) ? [...first.data!.result] : [];
+    const totalPages = Math.min(Number(first.data?.result_info?.total_pages ?? 1), maxPages);
+    if (!Number.isFinite(totalPages) || totalPages <= 1) {
+      return { ok: true, items };
+    }
+    const sep = basePath.includes('?') ? '&' : '?';
+    for (let page = 2; page <= totalPages; page++) {
+      const next = await this.restGet<T[]>(`${basePath}${sep}page=${page}`);
+      if (!next.ok) break;
+      const pageItems = Array.isArray(next.data?.result) ? next.data!.result : [];
+      if (pageItems.length === 0) break;
+      items.push(...pageItems);
+    }
+    return { ok: true, items };
+  }
+
   async verifyToken(): Promise<TokenVerifyResult> {
     const res = await this.restGet<{ id?: string; status?: string }>('/user/tokens/verify');
     if (!res.ok || !res.data?.result) {
@@ -289,69 +311,81 @@ export class CloudflareClient {
   }
 
   async listD1Databases(cfAccountId: string): Promise<{ ok: boolean; databases: CfD1Database[]; error?: string }> {
-    const res = await this.restGet<CfD1Database[]>(
+    const res = await this.restGetAllPages<CfD1Database>(
       `/accounts/${encodeURIComponent(cfAccountId)}/d1/database`
     );
     if (!res.ok) return { ok: false, databases: [], error: res.error };
-    return { ok: true, databases: Array.isArray(res.data?.result) ? res.data!.result : [] };
+    return { ok: true, databases: res.items };
   }
 
   async listR2Buckets(cfAccountId: string): Promise<{ ok: boolean; buckets: CfR2Bucket[]; error?: string }> {
-    const res = await this.restGet<{ buckets?: CfR2Bucket[] } | CfR2Bucket[]>(
-      `/accounts/${encodeURIComponent(cfAccountId)}/r2/buckets`
-    );
-    if (!res.ok) return { ok: false, buckets: [], error: res.error };
-    const result = res.data?.result;
-    const buckets = Array.isArray(result)
-      ? result
-      : Array.isArray(result?.buckets)
-        ? result.buckets
-        : [];
+    const basePath = `/accounts/${encodeURIComponent(cfAccountId)}/r2/buckets`;
+    const first = await this.restGet<{ buckets?: CfR2Bucket[] } | CfR2Bucket[]>(basePath);
+    if (!first.ok) return { ok: false, buckets: [], error: first.error };
+
+    const extract = (result: { buckets?: CfR2Bucket[] } | CfR2Bucket[] | undefined): CfR2Bucket[] =>
+      Array.isArray(result) ? result : Array.isArray(result?.buckets) ? result.buckets : [];
+
+    const buckets: CfR2Bucket[] = [...extract(first.data?.result)];
+    const seenCursors = new Set<string>();
+    let cursor = first.data?.result_info?.cursor;
+
+    for (let page = 2; page <= 20 && cursor && !seenCursors.has(cursor); page++) {
+      seenCursors.add(cursor);
+      const next = await this.restGet<{ buckets?: CfR2Bucket[] } | CfR2Bucket[]>(
+        `${basePath}?cursor=${encodeURIComponent(cursor)}`
+      );
+      if (!next.ok) break;
+      const nextBuckets = extract(next.data?.result);
+      if (nextBuckets.length === 0) break;
+      buckets.push(...nextBuckets);
+      cursor = next.data?.result_info?.cursor;
+    }
+
     return { ok: true, buckets };
   }
 
   async listDurableObjectNamespaces(
     cfAccountId: string
   ): Promise<{ ok: boolean; namespaces: CfDurableObjectNamespace[]; error?: string }> {
-    const res = await this.restGet<CfDurableObjectNamespace[]>(
+    const res = await this.restGetAllPages<CfDurableObjectNamespace>(
       `/accounts/${encodeURIComponent(cfAccountId)}/workers/durable_objects/namespaces`
     );
     if (!res.ok) return { ok: false, namespaces: [], error: res.error };
-    return { ok: true, namespaces: Array.isArray(res.data?.result) ? res.data!.result : [] };
+    return { ok: true, namespaces: res.items };
   }
 
   async listZones(cfAccountId: string): Promise<{ ok: boolean; zones: CfZone[]; error?: string }> {
-    const res = await this.restGet<CfZone[]>(
+    const res = await this.restGetAllPages<CfZone>(
       `/zones?account.id=${encodeURIComponent(cfAccountId)}&per_page=50`
     );
     if (!res.ok) return { ok: false, zones: [], error: res.error };
-    const allZones = Array.isArray(res.data?.result) ? res.data!.result : [];
-    const zones = allZones.filter((z) => !z.account?.id || z.account.id === cfAccountId);
+    const zones = res.items.filter((z) => !z.account?.id || z.account.id === cfAccountId);
     return { ok: true, zones };
   }
 
   async listZoneRoutes(zoneId: string): Promise<{ ok: boolean; routes: CfWorkerRoute[]; error?: string }> {
-    const res = await this.restGet<CfWorkerRoute[]>(
+    const res = await this.restGetAllPages<CfWorkerRoute>(
       `/zones/${encodeURIComponent(zoneId)}/workers/routes`
     );
     if (!res.ok) return { ok: false, routes: [], error: res.error };
-    return { ok: true, routes: Array.isArray(res.data?.result) ? res.data!.result : [] };
+    return { ok: true, routes: res.items };
   }
 
   async listCustomDomains(cfAccountId: string): Promise<{ ok: boolean; domains: CfCustomDomain[]; error?: string }> {
-    const res = await this.restGet<CfCustomDomain[]>(
+    const res = await this.restGetAllPages<CfCustomDomain>(
       `/accounts/${encodeURIComponent(cfAccountId)}/workers/domains`
     );
     if (!res.ok) return { ok: false, domains: [], error: res.error };
-    return { ok: true, domains: Array.isArray(res.data?.result) ? res.data!.result : [] };
+    return { ok: true, domains: res.items };
   }
 
   async listPagesProjects(cfAccountId: string): Promise<{ ok: boolean; projects: CfPagesProject[]; error?: string }> {
-    const res = await this.restGet<CfPagesProject[]>(
+    const res = await this.restGetAllPages<CfPagesProject>(
       `/accounts/${encodeURIComponent(cfAccountId)}/pages/projects`
     );
     if (!res.ok) return { ok: false, projects: [], error: res.error };
-    return { ok: true, projects: Array.isArray(res.data?.result) ? res.data!.result : [] };
+    return { ok: true, projects: res.items };
   }
 
   async scanAccount(cfAccountId: string): Promise<AccountScanResult> {

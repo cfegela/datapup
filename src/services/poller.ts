@@ -408,19 +408,21 @@ export async function runFastPoll(
     pushPoint(appId, 'worker', scriptName, 'errors', ts, errCount);
     pushPoint(appId, 'worker', scriptName, 'subrequests', ts, subrequests);
 
+    // Cloudflare workersInvocationsAdaptive returns CPU and wall time quantiles in microseconds (µs);
+    // normalize to milliseconds (ms) for dashboards and alert thresholds.
     if (row.quantiles?.cpuTimeP50 !== undefined) {
-      pushPoint(appId, 'worker', scriptName, 'cpu_time_p50', ts, Number(row.quantiles.cpuTimeP50));
+      pushPoint(appId, 'worker', scriptName, 'cpu_time_p50', ts, Number(row.quantiles.cpuTimeP50) / 1000);
     }
     if (row.quantiles?.cpuTimeP99 !== undefined) {
-      pushPoint(appId, 'worker', scriptName, 'cpu_time_p99', ts, Number(row.quantiles.cpuTimeP99));
+      pushPoint(appId, 'worker', scriptName, 'cpu_time_p99', ts, Number(row.quantiles.cpuTimeP99) / 1000);
     }
     const wallP50 = row.quantiles?.wallTimeP50 ?? row.quantiles?.durationP50;
     const wallP99 = row.quantiles?.wallTimeP99 ?? row.quantiles?.durationP99;
     if (wallP50 !== undefined) {
-      pushPoint(appId, 'worker', scriptName, 'wall_time_p50', ts, Number(wallP50));
+      pushPoint(appId, 'worker', scriptName, 'wall_time_p50', ts, Number(wallP50) / 1000);
     }
     if (wallP99 !== undefined) {
-      pushPoint(appId, 'worker', scriptName, 'wall_time_p99', ts, Number(wallP99));
+      pushPoint(appId, 'worker', scriptName, 'wall_time_p99', ts, Number(wallP99) / 1000);
     }
   }
 
@@ -707,7 +709,8 @@ export async function runSlowPoll(
     pushPoint(appId, 'd1', dbId, 'database_size_bytes', bucketTs, Number(row.max.databaseSizeBytes));
   }
 
-  // D1 top slow queries
+  // D1 top slow queries (keyed to hourly bucket matching datetimeHour filter to avoid 4x over-counting)
+  const slowQueryBucketTs = Math.floor(nowSec / 3600) * 3600;
   const slowQueryStmts: D1PreparedStatement[] = [];
   for (const row of acctData.d1QueriesAdaptiveGroups || []) {
     const dbId = row.dimensions?.databaseId;
@@ -727,6 +730,7 @@ export async function runSlowPoll(
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(cf_account_record_id, database_id, query_hash, bucket_ts)
            DO UPDATE SET
+             app_id = excluded.app_id,
              execution_count = excluded.execution_count,
              rows_read = excluded.rows_read,
              rows_written = excluded.rows_written,
@@ -747,7 +751,7 @@ export async function runSlowPoll(
           Number(row.sum?.rowsWritten ?? 0),
           Number(avgMs),
           Number(maxMs),
-          bucketTs,
+          slowQueryBucketTs,
           nowIso()
         )
     );
@@ -830,7 +834,7 @@ export async function runSlowPoll(
     db
       .prepare(
         `UPDATE cloudflare_accounts
-         SET last_slow_poll_at = ?, last_error = COALESCE(?, last_error), updated_at = ?
+         SET last_slow_poll_at = ?, last_error = ?, updated_at = ?
          WHERE id = ?`
       )
       .bind(finishedAt, errors.length > 0 ? errors.join('; ') : null, finishedAt, account.id),
@@ -861,9 +865,32 @@ export async function runSlowPoll(
   };
 }
 
+export const TELEMETRY_RETENTION_DAYS = 30;
+export const ALERT_HISTORY_RETENTION_DAYS = 90;
+
+/**
+ * Prunes expired telemetry points, slow queries, poll runs (>30d),
+ * and resolved alert history (>90d) to keep D1 storage bounded.
+ */
+export async function pruneOldTelemetry(
+  db: D1Database,
+  nowSec = Math.floor(Date.now() / 1000)
+): Promise<void> {
+  const telemetryCutoff = nowSec - TELEMETRY_RETENTION_DAYS * 86400;
+  const alertCutoffIso = new Date((nowSec - ALERT_HISTORY_RETENTION_DAYS * 86400) * 1000).toISOString();
+  await db.batch([
+    db.prepare(`DELETE FROM metric_points WHERE bucket_ts < ?`).bind(telemetryCutoff),
+    db.prepare(`DELETE FROM d1_slow_queries WHERE bucket_ts < ?`).bind(telemetryCutoff),
+    db.prepare(`DELETE FROM poll_runs WHERE bucket_ts < ?`).bind(telemetryCutoff),
+    db
+      .prepare(`DELETE FROM alert_events WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ?`)
+      .bind(alertCutoffIso),
+  ]);
+}
+
 // Cron Trigger dispatcher:
 // - every 1 minute: Fast Poller across all enabled accounts + Alert evaluation
-// - every 15 minutes: Auto-Discovery + Slow Poller + Alert evaluation
+// - every 15 minutes: Auto-Discovery + Slow Poller + Alert evaluation + Retention pruning
 export async function runScheduledTasks(
   cron: string,
   env: Env,
@@ -892,6 +919,19 @@ export async function runScheduledTasks(
           type: 'cron_poll_error',
           cron,
           account_id: account.id,
+          message: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+
+  if (isSlowCron) {
+    try {
+      await pruneOldTelemetry(env.DB);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          type: 'telemetry_prune_error',
           message: err instanceof Error ? err.message : String(err),
         })
       );

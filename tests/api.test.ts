@@ -11,7 +11,7 @@ async function seedAdmin() {
   const hash = await hashPassword(ADMIN_PASS);
   await env.DB.prepare(
     `INSERT OR IGNORE INTO users (id, email, password_hash, role, first_name, last_name, is_active, must_change_password)
-     VALUES ('00000000-0000-4000-8000-000000000001', ?, ?, 'system_admin', 'System', 'Administrator', 1, 1)`
+     VALUES ('00000000-0000-4000-8000-000000000001', ?, ?, 'system_admin', 'System', 'Administrator', 1, 0)`
   )
     .bind(ADMIN_EMAIL, hash)
     .run();
@@ -136,10 +136,18 @@ describe('Datapup Multi-Tenant Auth, RBAC & Crypto', () => {
     expect(createMember.status).toBe(201);
     expect(createMember.body.role).toBe('user');
 
-    // Member logs in and can read org endpoints, but cannot mutate org users or webhooks
+    // Member logs in, completes mandatory initial password change, then can read org endpoints
+    // but cannot mutate org users or webhooks
     const memberLogin = await loginAs(memberEmail, memberPass);
     expect(memberLogin.res.status).toBe(200);
     const memberToken = memberLogin.body.access_token!;
+
+    const memberPwChange = await call('/auth/password', {
+      token: memberToken,
+      method: 'PUT',
+      body: { current_password: memberPass, new_password: 'Viewer!Pass2' },
+    });
+    expect(memberPwChange.status).toBe(204);
 
     expect((await call('/applications', { token: memberToken })).status).toBe(200);
     expect((await call('/accounts', { token: memberToken })).status).toBe(200);
@@ -209,5 +217,167 @@ describe('Datapup Multi-Tenant Auth, RBAC & Crypto', () => {
       headers: { Cookie: login.refreshCookie },
     });
     expect(replay.status).toBe(401);
+  });
+
+  it('enforces must_change_password on protected API routes until password is updated', async () => {
+    const org = await registerOrg('ForceChange Org');
+    const resetRes = await call<{ temporary_password: string }>(
+      `/system/organizations/${org.orgId}/members/${org.user.id}/reset-password`,
+      { token: org.adminToken, method: 'POST' }
+    );
+    expect(resetRes.status).toBe(200);
+
+    const tempLogin = await loginAs(org.email, resetRes.body.temporary_password);
+    expect(tempLogin.res.status).toBe(200);
+    const tempToken = tempLogin.body.access_token!;
+
+    // Protected endpoints must return 403 while must_change_password = 1
+    const blockedApps = await call<{ error: string }>('/applications', { token: tempToken });
+    expect(blockedApps.status).toBe(403);
+    expect(blockedApps.body.error).toContain('password change required');
+
+    // /auth/me and /auth/password remain accessible
+    expect((await call('/auth/me', { token: tempToken })).status).toBe(200);
+    const changeRes = await call('/auth/password', {
+      token: tempToken,
+      method: 'PUT',
+      body: {
+        current_password: resetRes.body.temporary_password,
+        new_password: 'NewStrong!Password2',
+      },
+    });
+    expect(changeRes.status).toBe(204);
+
+    // After password change, protected endpoints succeed
+    expect((await call('/applications', { token: tempToken })).status).toBe(200);
+  });
+
+  it('blocks SSRF webhook URLs and validates alert rule config keys', async () => {
+    const org = await registerOrg('SSRF Guard Org');
+    const badUrls = [
+      'http://hooks.example.com/insecure',
+      'https://localhost/hook',
+      'https://127.0.0.1/hook',
+      'https://169.254.169.254/latest/meta-data',
+      'https://10.0.0.5/internal',
+      'https://192.168.1.10/hook',
+      'https://[::1]/hook',
+      'https://user:pass@hooks.example.com/creds',
+      'https://datapup.io/api/v1/health',
+      'https://metadata.internal/hook',
+    ];
+    for (const url of badUrls) {
+      const res = await call('/webhooks', {
+        token: org.token,
+        body: { name: 'Bad Hook', url },
+      });
+      expect(res.status, `expected 400 for ${url}`).toBe(400);
+    }
+
+    // Seed an alert rule and verify config validation
+    const ruleId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO alert_rules (
+         id, organization_id, rule_key, name, metric_target, severity, threshold_value, window_minutes,
+         config_json, is_enabled, created_at, updated_at
+       ) VALUES (?, ?, 'worker_error_spike', 'Worker Errors', 'worker', 'high', 2, 5, '{"min_requests":10}', 1, ?, ?)`
+    )
+      .bind(ruleId, org.orgId, now, now)
+      .run();
+
+    const badConfig1 = await call(`/alerts/rules/${ruleId}`, {
+      token: org.token,
+      method: 'PUT',
+      body: { config: { unknown_key: 123 } },
+    });
+    expect(badConfig1.status).toBe(400);
+
+    const badConfig2 = await call(`/alerts/rules/${ruleId}`, {
+      token: org.token,
+      method: 'PUT',
+      body: { config: { min_requests: -10 } },
+    });
+    expect(badConfig2.status).toBe(400);
+
+    const goodConfig = await call<{ config: { min_requests: number } }>(`/alerts/rules/${ruleId}`, {
+      token: org.token,
+      method: 'PUT',
+      body: { config: { min_requests: 25 } },
+    });
+    expect(goodConfig.status).toBe(200);
+    expect(goodConfig.body.config.min_requests).toBe(25);
+  });
+
+  it('rejects worker anchor reassignment and migrates historical telemetry on D1 reassignment', async () => {
+    const org = await registerOrg('Reassign Org');
+    const now = new Date().toISOString();
+    const acctId = crypto.randomUUID();
+    const appA = crypto.randomUUID();
+    const appB = crypto.randomUUID();
+    const workerResId = crypto.randomUUID();
+    const d1ResId = crypto.randomUUID();
+    const enc = await encryptSecret('tok', env.TOKEN_ENCRYPTION_KEY);
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO cloudflare_accounts (id, organization_id, name, cf_account_id, encrypted_token, token_iv, token_status, permissions_json, is_enabled, created_at, updated_at)
+         VALUES (?, ?, 'Acct', '11111111111111111111111111111111', ?, ?, 'valid', '{}', 1, ?, ?)`
+      ).bind(acctId, org.orgId, enc.ciphertext, enc.iv, now, now),
+      env.DB.prepare(
+        `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'app-a', 'app-a', 0, 'active', ?, ?, ?)`
+      ).bind(appA, org.orgId, acctId, now, now, now),
+      env.DB.prepare(
+        `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'app-b', 'app-b', 0, 'active', ?, ?, ?)`
+      ).bind(appB, org.orgId, acctId, now, now, now),
+      env.DB.prepare(
+        `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'worker', 'app-a', 'app-a', 'high', 'active', ?, ?, ?)`
+      ).bind(workerResId, org.orgId, acctId, appA, now, now, now),
+      env.DB.prepare(
+        `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'd1', 'db-move-1', 'move-db', 'low', 'active', ?, ?, ?)`
+      ).bind(d1ResId, org.orgId, acctId, appA, now, now, now),
+      env.DB.prepare(
+        `INSERT INTO metric_points (organization_id, cf_account_record_id, account_id, app_id, resource_type, resource_id, metric_name, bucket_ts, metric_value)
+         VALUES (?, ?, '11111111111111111111111111111111', ?, 'd1', 'db-move-1', 'read_queries', 1700000000, 99)`
+      ).bind(org.orgId, acctId, appA),
+      env.DB.prepare(
+        `INSERT INTO d1_slow_queries (id, organization_id, cf_account_record_id, app_id, database_id, query_hash, query_text, execution_count, rows_read, rows_written, avg_duration_ms, max_duration_ms, bucket_ts, updated_at)
+         VALUES (?, ?, ?, ?, 'db-move-1', 'h1', 'SELECT 1', 10, 10, 0, 5, 10, 1700000000, ?)`
+      ).bind(crypto.randomUUID(), org.orgId, acctId, appA, now),
+    ]);
+
+    // Worker anchor cannot be reassigned
+    const moveWorker = await call(`/applications/resources/${workerResId}/assign`, {
+      token: org.token,
+      method: 'PATCH',
+      body: { app_id: appB },
+    });
+    expect(moveWorker.status).toBe(400);
+
+    // D1 resource can be reassigned and historical rows migrate to appB
+    const moveD1 = await call(`/applications/resources/${d1ResId}/assign`, {
+      token: org.token,
+      method: 'PATCH',
+      body: { app_id: appB },
+    });
+    expect(moveD1.status).toBe(200);
+
+    const mp = await env.DB.prepare(
+      `SELECT app_id FROM metric_points WHERE organization_id = ? AND resource_id = 'db-move-1'`
+    )
+      .bind(org.orgId)
+      .first<{ app_id: string }>();
+    expect(mp?.app_id).toBe(appB);
+
+    const sq = await env.DB.prepare(
+      `SELECT app_id FROM d1_slow_queries WHERE organization_id = ? AND database_id = 'db-move-1'`
+    )
+      .bind(org.orgId)
+      .first<{ app_id: string }>();
+    expect(sq?.app_id).toBe(appB);
   });
 });

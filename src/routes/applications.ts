@@ -156,11 +156,14 @@ applicationRoutes.patch('/resources/:resourceId/assign', requireRole('org_admin'
   }
 
   const resource = await c.env.DB.prepare(
-    `SELECT id, cf_account_record_id FROM discovered_resources WHERE id = ? AND organization_id = ?`
+    `SELECT id, cf_account_record_id, resource_type, resource_id FROM discovered_resources WHERE id = ? AND organization_id = ?`
   )
     .bind(resourceId, orgId)
-    .first<{ id: string; cf_account_record_id: string }>();
+    .first<{ id: string; cf_account_record_id: string; resource_type: string; resource_id: string }>();
   if (!resource) return c.json({ error: 'resource not found' }, 404);
+  if (resource.resource_type === 'worker') {
+    return c.json({ error: 'worker primary anchor cannot be reassigned' }, 400);
+  }
 
   const targetApp = await c.env.DB.prepare(
     `SELECT id, cf_account_record_id FROM applications WHERE id = ? AND organization_id = ?`
@@ -172,11 +175,24 @@ applicationRoutes.patch('/resources/:resourceId/assign', requireRole('org_admin'
     return c.json({ error: 'resource can only be assigned to an application in the same Cloudflare account' }, 400);
   }
 
-  await c.env.DB.prepare(
-    `UPDATE discovered_resources SET app_id = ?, match_confidence = 'manual', updated_at = ? WHERE id = ?`
-  )
-    .bind(targetApp.id, nowIso(), resource.id)
-    .run();
+  const batchStmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `UPDATE discovered_resources SET app_id = ?, match_confidence = 'manual', updated_at = ? WHERE id = ?`
+    ).bind(targetApp.id, nowIso(), resource.id),
+    c.env.DB.prepare(
+      `UPDATE metric_points SET app_id = ?
+       WHERE organization_id = ? AND cf_account_record_id = ? AND resource_type = ? AND resource_id = ?`
+    ).bind(targetApp.id, orgId, resource.cf_account_record_id, resource.resource_type, resource.resource_id),
+  ];
+  if (resource.resource_type === 'd1') {
+    batchStmts.push(
+      c.env.DB.prepare(
+        `UPDATE d1_slow_queries SET app_id = ?
+         WHERE organization_id = ? AND cf_account_record_id = ? AND database_id = ?`
+      ).bind(targetApp.id, orgId, resource.cf_account_record_id, resource.resource_id)
+    );
+  }
+  await c.env.DB.batch(batchStmts);
 
   const updated = await c.env.DB.prepare(`SELECT * FROM discovered_resources WHERE id = ?`)
     .bind(resource.id)

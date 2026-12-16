@@ -5,14 +5,14 @@ import { CloudflareClient, setCloudflareFetch } from '../src/cloudflare/client';
 import { applyAbrScaling, clampWindowToLimits } from '../src/cloudflare/graphql';
 import { encryptSecret } from '../src/crypto/tokenCrypto';
 import { mapCloudflareAccountWithSecret } from '../src/db/mappers';
-import { evaluateAccountAlerts } from '../src/services/alerts';
+import { dispatchWebhook, evaluateAccountAlerts } from '../src/services/alerts';
 import { buildApplicationDashboard } from '../src/services/dashboards';
 import {
   matchResourceByHeuristic,
   runAccountDiscovery,
   SHARED_BUCKET_SCRIPT,
 } from '../src/services/discovery';
-import { runFastPoll, runSlowPoll, upsertMetricPoints } from '../src/services/poller';
+import { pruneOldTelemetry, runFastPoll, runSlowPoll, upsertMetricPoints } from '../src/services/poller';
 
 const BASE = 'http://localhost';
 const CF_ACCOUNT_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
@@ -352,7 +352,8 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
                     {
                       dimensions: { scriptName: 'edge-api', datetimeMinute: t0Iso },
                       sum: { requests: 100, errors: 5, subrequests: 20 },
-                      quantiles: { cpuTimeP50: 4.2, cpuTimeP99: 18.5, durationP50: 25, durationP99: 80 },
+                      // Cloudflare workersInvocationsAdaptive reports CPU & wall time in microseconds (µs)
+                      quantiles: { cpuTimeP50: 4200, cpuTimeP99: 18500, durationP50: 25000, durationP99: 80000 },
                       avg: { sampleInterval: 10 }, // ABR 10x -> 1000 reqs, 50 errs, quantiles unchanged
                     },
                   ],
@@ -450,8 +451,9 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     expect(dash!.summary.total_requests).toBe(1000);
     expect(dash!.summary.total_errors).toBe(50);
     expect(dash!.summary.error_rate_pct).toBe(5);
-    // Quantiles NOT scaled by ABR
+    // Quantiles converted µs -> ms and NOT scaled by ABR
     expect(dash!.summary.p99_cpu_ms).toBe(18.5);
+    expect(dash!.summary.p99_wall_ms).toBe(80);
     // Conditional panels: D1, R2, AI visible; DO hidden (no DO bound/metrics)
     expect(dash!.panels.d1.visible).toBe(true);
     expect(dash!.panels.d1.top_slow_queries).toHaveLength(1);
@@ -616,5 +618,329 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     expect(zoneBatchSizes).toEqual([10, 5]);
     expect(res.status).toBe('partial');
     expect(res.points_written).toBeGreaterThan(0);
+  });
+
+  it('aggregates storage gauges per resource without 4x over-counting on 7d timeframe', async () => {
+    const { orgId, account } = await setupOrgAndAccount();
+    const hourTs = Math.floor(Date.now() / 1000 / 3600) * 3600;
+    const nowIsoStr = new Date(hourTs * 1000).toISOString();
+    const appId = crypto.randomUUID();
+
+    await env.DB.prepare(
+      `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'gauge-app', 'gauge-app', 0, 'active', ?, ?, ?)`
+    )
+      .bind(appId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr)
+      .run();
+
+    // Four 15-minute polls of db-1 within the same hour (1 GB each) + one poll of db-2 (2 GB)
+    await upsertMetricPoints(env.DB, [
+      ...[0, 900, 1800, 2700].map((offset) => ({
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'd1' as const,
+        resource_id: 'db-1',
+        metric_name: 'database_size_bytes',
+        bucket_ts: hourTs + offset,
+        metric_value: 1_000_000_000,
+        tags_json: null,
+      })),
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'd1' as const,
+        resource_id: 'db-2',
+        metric_name: 'database_size_bytes',
+        bucket_ts: hourTs + 900,
+        metric_value: 2_000_000_000,
+        tags_json: null,
+      },
+    ]);
+
+    const dash = await buildApplicationDashboard(env.DB, orgId, appId, '7d', hourTs + 3000);
+    expect(dash).not.toBeNull();
+    // Must be latest(db-1) + latest(db-2) = 3 GB, NOT 4 * 1 GB + 2 GB = 6 GB
+    expect(dash!.panels.d1.latency_and_footprint.latest_size_bytes).toBe(3_000_000_000);
+  });
+
+  it('auto-resolves stale firing alerts on zero traffic and enforces min_increase_pct on DO memory creep', async () => {
+    const { orgId, account } = await setupOrgAndAccount();
+    const { ensureDefaultAlertRules } = await import('../src/services/discovery');
+    await ensureDefaultAlertRules(env.DB, orgId, account.id);
+
+    const baseHour = Math.floor(Date.now() / 1000 / 3600) * 3600;
+    const nowIsoStr = new Date(baseHour * 1000).toISOString();
+    const appId = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'creep-app', 'creep-app', 0, 'active', ?, ?, ?)`
+    )
+      .bind(appId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr)
+      .run();
+
+    // 1. Trigger worker_error_spike at baseHour
+    const pts = [];
+    for (let i = 4; i >= 0; i--) {
+      const ts = baseHour - i * 60;
+      pts.push(
+        {
+          organization_id: orgId,
+          cf_account_record_id: account.id,
+          account_id: CF_ACCOUNT_ID,
+          app_id: appId,
+          resource_type: 'worker' as const,
+          resource_id: 'creep-app',
+          metric_name: 'requests',
+          bucket_ts: ts,
+          metric_value: 100,
+          tags_json: null,
+        },
+        {
+          organization_id: orgId,
+          cf_account_record_id: account.id,
+          account_id: CF_ACCOUNT_ID,
+          app_id: appId,
+          resource_type: 'worker' as const,
+          resource_id: 'creep-app',
+          metric_name: 'errors',
+          bucket_ts: ts,
+          metric_value: 20,
+          tags_json: null,
+        }
+      );
+    }
+    // 2. DO memory creep below 5% jitter (100 MiB -> 101 MiB -> 102 MiB = +2%) -> must NOT fire
+    const mib = 1024 * 1024;
+    pts.push(
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'durable_object' as const,
+        resource_id: 'do-jitter',
+        metric_name: 'memory_p99_bytes',
+        bucket_ts: baseHour - 2 * 3600,
+        metric_value: 100 * mib,
+        tags_json: null,
+      },
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'durable_object' as const,
+        resource_id: 'do-jitter',
+        metric_name: 'memory_p99_bytes',
+        bucket_ts: baseHour - 3600,
+        metric_value: 101 * mib,
+        tags_json: null,
+      },
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'durable_object' as const,
+        resource_id: 'do-jitter',
+        metric_name: 'memory_p99_bytes',
+        bucket_ts: baseHour,
+        metric_value: 102 * mib,
+        tags_json: null,
+      },
+      // Real leak (+25%: 100 -> 112 -> 125 MiB) -> MUST fire
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'durable_object' as const,
+        resource_id: 'do-leak',
+        metric_name: 'memory_p99_bytes',
+        bucket_ts: baseHour - 2 * 3600,
+        metric_value: 100 * mib,
+        tags_json: null,
+      },
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'durable_object' as const,
+        resource_id: 'do-leak',
+        metric_name: 'memory_p99_bytes',
+        bucket_ts: baseHour - 3600,
+        metric_value: 112 * mib,
+        tags_json: null,
+      },
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'durable_object' as const,
+        resource_id: 'do-leak',
+        metric_name: 'memory_p99_bytes',
+        bucket_ts: baseHour,
+        metric_value: 125 * mib,
+        tags_json: null,
+      }
+    );
+    await upsertMetricPoints(env.DB, pts);
+
+    const eval1 = await evaluateAccountAlerts(env.DB, env, orgId, account.id, { nowSec: baseHour });
+    expect(eval1.alerts_opened).toBe(2); // worker_error_spike + do-leak (NOT do-jitter)
+
+    const firingRows = await env.DB.prepare(
+      `SELECT rule_key, resource_id FROM alert_events WHERE organization_id = ? AND status = 'firing'`
+    )
+      .bind(orgId)
+      .all<{ rule_key: string; resource_id: string }>();
+    expect(firingRows.results.map((r) => r.resource_id).sort()).toEqual(['creep-app', 'do-leak']);
+
+    // Advance 30 minutes with zero traffic -> stale worker_error_spike alert auto-resolves
+    const eval2 = await evaluateAccountAlerts(env.DB, env, orgId, account.id, { nowSec: baseHour + 1800 });
+    expect(eval2.alerts_resolved).toBeGreaterThanOrEqual(1);
+
+    const workerAlert = await env.DB.prepare(
+      `SELECT status FROM alert_events WHERE organization_id = ? AND resource_id = 'creep-app'`
+    )
+      .bind(orgId)
+      .first<{ status: string }>();
+    expect(workerAlert?.status).toBe('resolved');
+  });
+
+  it('fails closed when webhook secret decryption fails without sending unsigned requests', async () => {
+    const { orgId } = await setupOrgAndAccount();
+    const whId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO webhooks (id, organization_id, name, url, format, secret_encrypted, secret_iv, min_severity, is_enabled, created_at, updated_at)
+       VALUES (?, ?, 'Corrupt Hook', 'https://hooks.example.com/corrupt', 'generic', 'not-valid-b64', 'bad-iv', 'low', 1, ?, ?)`
+    )
+      .bind(whId, orgId, now, now)
+      .run();
+
+    const row = await env.DB.prepare(`SELECT * FROM webhooks WHERE id = ?`).bind(whId).first<Record<string, unknown>>();
+    let called = false;
+    const spyFetch: typeof fetch = async () => {
+      called = true;
+      return new Response('ok', { status: 200 });
+    };
+
+    const res = await dispatchWebhook(
+      env.DB,
+      env,
+      row!,
+      {
+        event_type: 'webhook.test',
+        severity: 'low',
+        rule_name: 'Test',
+        summary: 'Test',
+        triggered_at: now,
+      },
+      spyFetch
+    );
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('decrypt');
+    expect(called).toBe(false);
+  });
+
+  it('paginates Cloudflare REST endpoints and prunes expired telemetry', async () => {
+    const paginatedFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/d1/database?page=2')) {
+        return mockJson({
+          success: true,
+          result: [{ uuid: 'db-page-2', name: 'second-db' }],
+          result_info: { page: 2, total_pages: 2 },
+        });
+      }
+      if (url.endsWith('/d1/database')) {
+        return mockJson({
+          success: true,
+          result: [{ uuid: 'db-page-1', name: 'first-db' }],
+          result_info: { page: 1, total_pages: 2 },
+        });
+      }
+      if (url.includes('/r2/buckets?cursor=cur-2')) {
+        return mockJson({
+          success: true,
+          result: { buckets: [{ name: 'bucket-page-2' }] },
+          result_info: {},
+        });
+      }
+      if (url.endsWith('/r2/buckets')) {
+        return mockJson({
+          success: true,
+          result: { buckets: [{ name: 'bucket-page-1' }] },
+          result_info: { cursor: 'cur-2' },
+        });
+      }
+      return mockJson({ success: false }, 404);
+    };
+
+    const client = new CloudflareClient('tok', paginatedFetch);
+    const d1 = await client.listD1Databases(CF_ACCOUNT_ID);
+    expect(d1.ok).toBe(true);
+    expect(d1.databases.map((d) => d.uuid)).toEqual(['db-page-1', 'db-page-2']);
+
+    const r2 = await client.listR2Buckets(CF_ACCOUNT_ID);
+    expect(r2.ok).toBe(true);
+    expect(r2.buckets.map((b) => b.name)).toEqual(['bucket-page-1', 'bucket-page-2']);
+
+    // Retention pruning check
+    const { orgId, account } = await setupOrgAndAccount();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const oldTs = nowSec - 45 * 86400;
+    const recentTs = nowSec - 600;
+    const appId = crypto.randomUUID();
+    const nowIsoStr = new Date(nowSec * 1000).toISOString();
+
+    await env.DB.prepare(
+      `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'prune-app', 'prune-app', 0, 'active', ?, ?, ?)`
+    )
+      .bind(appId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr)
+      .run();
+
+    await upsertMetricPoints(env.DB, [
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'worker',
+        resource_id: 'prune-app',
+        metric_name: 'requests',
+        bucket_ts: oldTs,
+        metric_value: 10,
+        tags_json: null,
+      },
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'worker',
+        resource_id: 'prune-app',
+        metric_name: 'requests',
+        bucket_ts: recentTs,
+        metric_value: 20,
+        tags_json: null,
+      },
+    ]);
+
+    await pruneOldTelemetry(env.DB, nowSec);
+    const remaining = await env.DB.prepare(
+      `SELECT bucket_ts FROM metric_points WHERE organization_id = ? AND resource_id = 'prune-app'`
+    )
+      .bind(orgId)
+      .all<{ bucket_ts: number }>();
+    expect(remaining.results.map((r) => r.bucket_ts)).toEqual([recentTs]);
   });
 });

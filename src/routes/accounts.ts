@@ -15,6 +15,7 @@ import {
   requireOrganization,
   requireRole,
 } from '../middleware/auth';
+import { rateLimit } from '../middleware/rateLimit';
 import { evaluateAccountAlerts } from '../services/alerts';
 import { ensureDefaultAlertRules, runAccountDiscovery } from '../services/discovery';
 import { runFastPoll, runSlowPoll } from '../services/poller';
@@ -309,7 +310,9 @@ accountRoutes.delete('/:id', requireRole('org_admin'), async (c) => {
   return c.body(null, 204);
 });
 
-accountRoutes.post('/:id/verify', requireRole('org_admin'), async (c) => {
+const manualOpsLimit = rateLimit({ limit: 30, windowMs: 5 * 60 * 1000 });
+
+accountRoutes.post('/:id/verify', requireRole('org_admin'), manualOpsLimit, async (c) => {
   const id = c.req.param('id');
   if (!isValidUUID(id)) return c.json({ error: 'invalid account ID' }, 400);
   const orgId = organizationIdOf(c.get('user'));
@@ -349,7 +352,7 @@ accountRoutes.post('/:id/verify', requireRole('org_admin'), async (c) => {
   );
 });
 
-accountRoutes.post('/:id/discover', requireRole('org_admin'), async (c) => {
+accountRoutes.post('/:id/discover', requireRole('org_admin'), manualOpsLimit, async (c) => {
   const id = c.req.param('id');
   if (!isValidUUID(id)) return c.json({ error: 'invalid account ID' }, 400);
   const orgId = organizationIdOf(c.get('user'));
@@ -369,7 +372,7 @@ accountRoutes.post('/:id/discover', requireRole('org_admin'), async (c) => {
   return c.json(summary, 200);
 });
 
-accountRoutes.post('/:id/poll', requireRole('org_admin'), async (c) => {
+accountRoutes.post('/:id/poll', requireRole('org_admin'), manualOpsLimit, async (c) => {
   const id = c.req.param('id');
   if (!isValidUUID(id)) return c.json({ error: 'invalid account ID' }, 400);
   const orgId = organizationIdOf(c.get('user'));
