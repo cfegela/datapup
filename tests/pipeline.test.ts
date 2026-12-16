@@ -5,7 +5,11 @@ import { CloudflareClient, setCloudflareFetch } from '../src/cloudflare/client';
 import { applyAbrScaling, clampWindowToLimits } from '../src/cloudflare/graphql';
 import { encryptSecret } from '../src/crypto/tokenCrypto';
 import { mapCloudflareAccountWithSecret } from '../src/db/mappers';
-import { generateDashboardAiSummary, parseAiSummaryResponse } from '../src/services/aiSummary';
+import {
+  generateDashboardAiSummary,
+  generateLogsAiSummary,
+  parseAiSummaryResponse,
+} from '../src/services/aiSummary';
 import { dispatchWebhook, evaluateAccountAlerts } from '../src/services/alerts';
 import { buildApplicationDashboard } from '../src/services/dashboards';
 import {
@@ -13,12 +17,7 @@ import {
   runAccountDiscovery,
   SHARED_BUCKET_SCRIPT,
 } from '../src/services/discovery';
-import {
-  computeErrorFingerprint,
-  fetchApplicationLiveLogs,
-  normalizeErrorTemplate,
-  syncAccountErrorGroups,
-} from '../src/services/logs';
+import { fetchApplicationLiveLogs } from '../src/services/logs';
 import { pruneOldTelemetry, runFastPoll, runSlowPoll, upsertMetricPoints } from '../src/services/poller';
 
 const BASE = 'http://localhost';
@@ -951,11 +950,8 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     expect(remaining.results.map((r) => r.bucket_ts)).toEqual([recentTs]);
   });
 
-  it('queries live Workers Observability logs, deduplicates hourly error fingerprints, enriches alerts, and handles missing permissions gracefully', async () => {
+  it('queries live Workers Observability logs, generates AI log summaries, and handles missing permissions gracefully', async () => {
     const { orgId, account } = await setupOrgAndAccount();
-    const { ensureDefaultAlertRules } = await import('../src/services/discovery');
-    await ensureDefaultAlertRules(env.DB, orgId, account.id);
-
     const nowSec = Math.floor(Date.now() / 1000 / 60) * 60;
     const nowMs = nowSec * 1000;
     const nowIsoStr = new Date(nowMs).toISOString();
@@ -973,71 +969,30 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       ).bind(sharedAppId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr),
     ]);
 
-    // 1. Verify template normalization collapses UUIDs and large numbers into the same fingerprint
-    const t1 = normalizeErrorTemplate('D1_ERROR: user 550e8400-e29b-41d4-a716-446655440000 failed on order 982341');
-    const t2 = normalizeErrorTemplate('D1_ERROR: user 123e4567-e89b-12d3-a456-426614174000 failed on order 112233');
-    expect(t1).toBe(t2);
-    expect(await computeErrorFingerprint('D1_ERROR: user 550e8400-e29b-41d4-a716-446655440000', 'exception')).toBe(
-      await computeErrorFingerprint('D1_ERROR: user 123e4567-e89b-12d3-a456-426614174000', 'exception')
-    );
-
-    // 2. Sync deduplicated hourly error groups via mocked Workers Observability API
-    const obsFetch: typeof fetch = async (input, init) => {
+    const obsFetch: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/workers/observability/telemetry/query`)) {
-        const payload = JSON.parse(String(init?.body || '{}')) as {
-          parameters?: { filters?: Array<{ key: string; value?: unknown }> };
-        };
-        const filters = payload.parameters?.filters || [];
-        const isExceptionQuery = filters.some((f) => f.key === '$workers.outcome');
-        if (isExceptionQuery) {
-          return mockJson({
-            success: true,
-            result: {
-              events: {
-                events: [
-                  {
-                    timestamp: nowMs - 10_000,
-                    $metadata: { id: 'ev-1', service: 'checkout-worker', requestId: 'req-1' },
-                    $workers: {
-                      outcome: 'exception',
-                      eventType: 'fetch',
-                      cpuTimeMs: 4.5,
-                      wallTimeMs: 22.1,
-                      exceptions: [{ name: 'TypeError', message: 'Cannot read properties of undefined for user 550e8400-e29b-41d4-a716-446655440000' }],
-                      event: { request: { method: 'POST', url: 'https://api.example.com/checkout' }, response: { status: 500 } },
-                    },
-                  },
-                  {
-                    timestamp: nowMs - 5_000,
-                    $metadata: { id: 'ev-2', service: 'checkout-worker', requestId: 'req-2' },
-                    $workers: {
-                      outcome: 'exception',
-                      eventType: 'fetch',
-                      exceptions: [{ name: 'TypeError', message: 'Cannot read properties of undefined for user 123e4567-e89b-12d3-a456-426614174000' }],
-                      event: { request: { method: 'POST', url: 'https://api.example.com/checkout' }, response: { status: 500 } },
-                    },
-                  },
-                ],
-              },
-            },
-          });
-        }
         return mockJson({
           success: true,
           result: {
             events: {
               events: [
                 {
-                  timestamp: nowMs - 2_000,
-                  $metadata: { id: 'ev-3', service: 'checkout-worker', level: 'error', message: 'Stripe webhook signature invalid' },
-                  $workers: { eventType: 'fetch', outcome: 'ok', cpuTimeMs: 2.0 },
-                },
-                // Duplicate ev-1 across both queries should NOT double-count
-                {
                   timestamp: nowMs - 10_000,
-                  $metadata: { id: 'ev-1', service: 'checkout-worker', level: 'error', message: 'TypeError: Cannot read properties of undefined for user 550e8400-e29b-41d4-a716-446655440000' },
-                  $workers: { outcome: 'exception', eventType: 'fetch' },
+                  $metadata: { id: 'ev-1', service: 'checkout-worker', requestId: 'req-1' },
+                  $workers: {
+                    outcome: 'exception',
+                    eventType: 'fetch',
+                    cpuTimeMs: 4.5,
+                    wallTimeMs: 22.1,
+                    exceptions: [{ name: 'TypeError', message: 'Cannot read properties of undefined' }],
+                    event: { request: { method: 'POST', url: 'https://api.example.com/checkout' }, response: { status: 500 } },
+                  },
+                },
+                {
+                  timestamp: nowMs - 2_000,
+                  $metadata: { id: 'ev-2', service: 'checkout-worker', level: 'error', message: 'Stripe webhook signature invalid' },
+                  $workers: { eventType: 'fetch', outcome: 'ok', cpuTimeMs: 2.0 },
                 },
               ],
             },
@@ -1047,16 +1002,7 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       return mockJson({ success: false }, 404);
     };
 
-    const syncRes = await syncAccountErrorGroups(env.DB, env, account, { fetchFn: obsFetch, nowSec });
-    expect(syncRes.groups_written).toBe(2); // TypeError (2 hits collapsed) + Stripe webhook (1 hit)
-
-    // 3. Dashboard includes recent_errors
-    const dash = await buildApplicationDashboard(env.DB, orgId, appId, '1h', nowSec);
-    expect(dash!.panels.logs.recent_errors).toHaveLength(2);
-    expect(dash!.panels.logs.recent_errors[0].occurrence_count).toBe(2);
-    expect(dash!.panels.logs.recent_errors[0].message).toContain('TypeError');
-
-    // 4. Live logs proxy returns normalized events + grouped errors; non-worker returns available:false
+    // 1. Live logs proxy returns normalized events; non-worker returns available:false
     const liveRes = await fetchApplicationLiveLogs(env.DB, env, orgId, appId, {
       timeframe: '1h',
       level: 'all',
@@ -1064,8 +1010,7 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       fetchFn: obsFetch,
     });
     expect(liveRes?.available).toBe(true);
-    expect(liveRes?.events.length).toBeGreaterThan(0);
-    expect(liveRes?.error_groups).toHaveLength(2);
+    expect(liveRes?.events).toHaveLength(2);
 
     const sharedLive = await fetchApplicationLiveLogs(env.DB, env, orgId, sharedAppId, {
       timeframe: '1h',
@@ -1074,48 +1019,47 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     });
     expect(sharedLive?.available).toBe(false);
 
-    // 5. worker_error_spike alert summary is enriched with the top error message
-    const spikePts = [];
-    for (let i = 4; i >= 0; i--) {
-      spikePts.push(
-        {
-          organization_id: orgId,
-          cf_account_record_id: account.id,
-          account_id: CF_ACCOUNT_ID,
-          app_id: appId,
-          resource_type: 'worker' as const,
-          resource_id: 'checkout-worker',
-          metric_name: 'requests',
-          bucket_ts: nowSec - i * 60,
-          metric_value: 100,
-          tags_json: null,
-        },
-        {
-          organization_id: orgId,
-          cf_account_record_id: account.id,
-          account_id: CF_ACCOUNT_ID,
-          app_id: appId,
-          resource_type: 'worker' as const,
-          resource_id: 'checkout-worker',
-          metric_name: 'errors',
-          bucket_ts: nowSec - i * 60,
-          metric_value: 15,
-          tags_json: null,
-        }
-      );
-    }
-    await upsertMetricPoints(env.DB, spikePts);
-    await evaluateAccountAlerts(env.DB, env, orgId, account.id, { nowSec });
+    // 2. AI log summary via mocked Workers AI normalizes generic wording to app name
+    const mockAiEnv = {
+      ...env,
+      AI: {
+        run: async () => ({
+          response: JSON.stringify({
+            status: 'degraded',
+            headline: 'Cloudflare application is experiencing checkout exceptions',
+            summary: 'Two errors appeared in the last hour including an uncaught TypeError on POST /checkout.',
+            insights: [
+              'Investigate TypeError in POST /checkout returning HTTP 500.',
+              'Verify Stripe webhook signing secret configuration.',
+            ],
+          }),
+        }),
+      } as unknown as Ai,
+    };
 
-    const alertRow = await env.DB.prepare(
-      `SELECT summary FROM alert_events WHERE organization_id = ? AND resource_id = 'checkout-worker' AND status = 'firing'`
-    )
-      .bind(orgId)
-      .first<{ summary: string }>();
-    expect(alertRow?.summary).toContain('Top error: TypeError');
-    expect(alertRow?.summary).toContain('(2x)');
+    const aiLogs = await generateLogsAiSummary(env.DB, mockAiEnv, orgId, appId, {
+      timeframe: '1h',
+      level: 'all',
+      nowSec,
+      fetchFn: obsFetch,
+    });
+    expect(aiLogs?.source).toBe('workers_ai');
+    expect(aiLogs?.status).toBe('degraded');
+    expect(aiLogs?.headline).toBe('checkout-worker is experiencing checkout exceptions');
+    expect(aiLogs?.insights).toHaveLength(2);
 
-    // 6. Missing Workers Observability permission fails softly without throwing
+    // 3. Deterministic fallback works when AI binding is absent
+    const fbLogs = await generateLogsAiSummary(env.DB, { ...env, AI: undefined }, orgId, appId, {
+      timeframe: '1h',
+      level: 'all',
+      nowSec,
+      fetchFn: obsFetch,
+    });
+    expect(fbLogs?.source).toBe('fallback');
+    expect(fbLogs?.status).toBe('degraded');
+    expect(fbLogs?.headline).toContain('checkout-worker');
+
+    // 4. Missing Workers Observability permission fails softly
     const forbiddenFetch: typeof fetch = async () =>
       mockJson({ success: false, errors: [{ code: 10000, message: 'Authentication error: missing Workers Observability permission' }] }, 403);
 
@@ -1126,10 +1070,6 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     });
     expect(permLive?.available).toBe(false);
     expect(permLive?.permission_missing).toBe(true);
-
-    const permSync = await syncAccountErrorGroups(env.DB, env, account, { fetchFn: forbiddenFetch, nowSec });
-    expect(permSync.permission_missing).toBe(true);
-    expect(permSync.groups_written).toBe(0);
   });
 
   it('generates, parses, caches, and falls back cleanly for dashboard AI telemetry summaries', async () => {

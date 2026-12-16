@@ -11,7 +11,7 @@ import {
   requireRole,
 } from '../middleware/auth';
 import { rateLimit } from '../middleware/rateLimit';
-import { generateDashboardAiSummary } from '../services/aiSummary';
+import { generateDashboardAiSummary, generateLogsAiSummary } from '../services/aiSummary';
 import { buildApplicationDashboard, parseTimeframe } from '../services/dashboards';
 import {
   fetchApplicationLiveLogs,
@@ -156,6 +156,26 @@ applicationRoutes.get('/:id/logs', liveLogsLimit, async (c) => {
   });
   if (!result) return c.json({ error: 'application not found' }, 404);
   return c.json(result, 200);
+});
+
+applicationRoutes.get('/:id/logs/ai-summary', aiSummaryLimit, async (c) => {
+  const id = c.req.param('id');
+  if (!isValidUUID(id)) return c.json({ error: 'invalid application ID' }, 400);
+  const orgId = organizationIdOf(c.get('user'));
+  const timeframe = parseLogTimeframe(c.req.query('timeframe'));
+  const level = parseLogLevel(c.req.query('level'));
+  const search = (c.req.query('search') || '').trim().slice(0, 200);
+  const rawLimit = Number(c.req.query('limit') ?? 100);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(10, Math.round(rawLimit)), 200) : 100;
+
+  const summary = await generateLogsAiSummary(c.env.DB, c.env, orgId, id, {
+    timeframe,
+    level,
+    search: search || undefined,
+    limit,
+  });
+  if (!summary) return c.json({ error: 'application not found' }, 404);
+  return c.json(summary, 200);
 });
 
 applicationRoutes.get('/:id/resources', async (c) => {

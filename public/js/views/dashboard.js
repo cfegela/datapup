@@ -167,7 +167,70 @@ export async function applicationDashboardView(params) {
         }
     }
 
-    async function renderLogsPanel(logsRoot) {
+    async function loadLogsAiSummary(summaryRoot, seq) {
+        if (!summaryRoot) return;
+        summaryRoot.innerHTML = `
+            <div class="ai-summary-card">
+                <div class="ai-summary-header">
+                    <div class="ai-summary-title">Summary</div>
+                    <span class="ai-summary-meta">Analyzing ${escapeHtml(timeframe)} logs...</span>
+                </div>
+                <p class="ai-summary-body" style="margin-bottom: 0;">Generating plain-English summary of matching Workers log events...</p>
+            </div>
+        `;
+        try {
+            const ai = await api.getApplicationLogsAiSummary(appId, {
+                timeframe,
+                level: logLevel,
+                search: logSearch,
+                limit: 100,
+            });
+            if (seq !== renderSeq) return;
+            const insights = Array.isArray(ai.insights) ? ai.insights : [];
+            summaryRoot.innerHTML = `
+                <div class="ai-summary-card status-${escapeHtml(ai.status || 'healthy')}">
+                    <div class="ai-summary-header">
+                        <div class="ai-summary-title">
+                            <span>Summary</span>
+                            ${aiStatusBadge(ai.status)}
+                        </div>
+                        <div class="ai-summary-meta">
+                            <span>Updated ${formatRelativeTime(ai.generated_at)}</span>
+                            <button type="button" class="btn btn-secondary btn-sm" id="logs-ai-refresh-btn">Regenerate</button>
+                        </div>
+                    </div>
+                    <div class="ai-summary-headline">${escapeHtml(ai.headline || '')}</div>
+                    <p class="ai-summary-body">${escapeHtml(ai.summary || '')}</p>
+                    ${insights.length > 0 ? `
+                        <ul class="ai-summary-insights">
+                            ${insights.map(item => `<li>${escapeHtml(item)}</li>`).join('')}
+                        </ul>
+                    ` : ''}
+                </div>
+            `;
+            const refreshBtn = summaryRoot.querySelector('#logs-ai-refresh-btn');
+            if (refreshBtn) {
+                refreshBtn.addEventListener('click', () => loadLogsAiSummary(summaryRoot, seq));
+            }
+        } catch (err) {
+            if (seq !== renderSeq) return;
+            summaryRoot.innerHTML = `
+                <div class="ai-summary-card">
+                    <div class="ai-summary-header">
+                        <div class="ai-summary-title">Summary</div>
+                        <button type="button" class="btn btn-secondary btn-sm" id="logs-ai-retry-btn">Retry</button>
+                    </div>
+                    <p class="ai-summary-body" style="margin-bottom: 0; color: var(--text-secondary);">Unable to generate log summary right now: ${escapeHtml(err.message)}</p>
+                </div>
+            `;
+            const retryBtn = summaryRoot.querySelector('#logs-ai-retry-btn');
+            if (retryBtn) {
+                retryBtn.addEventListener('click', () => loadLogsAiSummary(summaryRoot, seq));
+            }
+        }
+    }
+
+    async function renderLogsPanel(logsRoot, seq) {
         logsRoot.innerHTML = '<div class="loading">Querying Cloudflare Workers Logs...</div>';
         try {
             const data = await api.getApplicationLogs(appId, {
@@ -176,8 +239,8 @@ export async function applicationDashboardView(params) {
                 search: logSearch,
                 limit: 100,
             });
+            if (seq !== renderSeq) return;
 
-            const groups = data.error_groups || [];
             const events = data.events || [];
 
             logsRoot.innerHTML = `
@@ -207,40 +270,9 @@ export async function applicationDashboardView(params) {
                     </div>
                 ` : ''}
 
-                ${groups.length > 0 ? `
-                    <div class="card" style="margin-bottom: 1.25rem;">
-                        <h3 class="card-header" style="font-size: 1rem;">Grouped Errors &amp; Exceptions (${timeframe})</h3>
-                        <div class="table-container">
-                            <table>
-                                <thead>
-                                    <tr>
-                                        <th>Level / Outcome</th>
-                                        <th>Error Message</th>
-                                        <th>Hits</th>
-                                        <th>Last Seen</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    ${groups.map(g => `
-                                        <tr>
-                                            <td data-label="Level / Outcome">
-                                                <span class="badge ${levelBadgeClass(g.level, g.outcome)}">${escapeHtml(g.outcome && g.outcome !== 'ok' ? g.outcome : g.level)}</span>
-                                            </td>
-                                            <td data-label="Error Message" class="log-message-cell">
-                                                ${escapeHtml(g.message)}
-                                                ${g.sample_url ? `<br><small style="color: var(--text-secondary);">${escapeHtml(g.sample_url)}${g.sample_status ? ` (${g.sample_status})` : ''}</small>` : ''}
-                                            </td>
-                                            <td data-label="Hits"><strong>${formatCompactNumber(g.occurrence_count)}</strong></td>
-                                            <td data-label="Last Seen" style="white-space: nowrap;">${formatRelativeTime(g.last_seen_at)}</td>
-                                        </tr>
-                                    `).join('')}
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                ` : ''}
-
                 ${data.available ? `
+                    <div id="logs-ai-summary-root"></div>
+
                     <div class="card">
                         <div class="dashboard-row-header" style="margin-bottom: 0.75rem;">
                             <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Live Workers Logs (${events.length})</h3>
@@ -300,7 +332,8 @@ export async function applicationDashboardView(params) {
             const runQuery = () => {
                 logLevel = levelSelect.value;
                 logSearch = searchInput.value.trim();
-                renderLogsPanel(logsRoot);
+                const nextSeq = ++renderSeq;
+                renderLogsPanel(logsRoot, nextSeq);
             };
 
             if (levelSelect) levelSelect.addEventListener('change', runQuery);
@@ -323,7 +356,13 @@ export async function applicationDashboardView(params) {
                     }
                 });
             });
+
+            if (data.available) {
+                const logsSummaryRoot = logsRoot.querySelector('#logs-ai-summary-root');
+                void loadLogsAiSummary(logsSummaryRoot, seq);
+            }
         } catch (err) {
+            if (seq !== renderSeq) return;
             logsRoot.innerHTML = `<div class="card"><p style="color: var(--danger);">Failed to query live logs: ${escapeHtml(err.message)}</p></div>`;
         }
     }
@@ -349,7 +388,6 @@ export async function applicationDashboardView(params) {
             if (!isWorkerApp && activeTab === 'logs') {
                 activeTab = 'overview';
             }
-            const recentErrors = panels.logs?.recent_errors || [];
             const siblingApps = allAccountApps.filter(
                 (a) => a.cf_account_record_id === app.cf_account_record_id && a.status === 'active'
             );
@@ -379,7 +417,7 @@ export async function applicationDashboardView(params) {
                             ${isWorkerApp ? `
                             <div class="timeframe-bar" role="tablist" aria-label="Dashboard view">
                                 <button type="button" class="timeframe-btn dashboard-tab-btn ${activeTab === 'overview' ? 'active' : ''}" data-tab="overview">Overview</button>
-                                <button type="button" class="timeframe-btn dashboard-tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Live Logs${recentErrors.length > 0 ? ` (${recentErrors.length})` : ''}</button>
+                                <button type="button" class="timeframe-btn dashboard-tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Live Logs</button>
                             </div>
                             ` : ''}
                             <div class="timeframe-bar" role="group" aria-label="Timeframe">
@@ -454,36 +492,6 @@ export async function applicationDashboardView(params) {
                                 <div class="chart-canvas-wrap"><canvas id="chart-subrequests"></canvas></div>
                             </div>
                         </div>
-                        ${recentErrors.length > 0 ? `
-                        <div class="card" style="margin-top: 1.25rem;">
-                            <div class="dashboard-row-header" style="margin-bottom: 0.75rem;">
-                                <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Recent Errors &amp; Exceptions (${recentErrors.length})</h3>
-                                <button type="button" class="btn btn-secondary btn-sm" id="open-error-logs-btn">Inspect Live Error Logs &rarr;</button>
-                            </div>
-                            <div class="table-container">
-                                <table>
-                                    <thead>
-                                        <tr>
-                                            <th>Type</th>
-                                            <th>Message</th>
-                                            <th>Hits</th>
-                                            <th>Last Seen</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        ${recentErrors.slice(0, 5).map(g => `
-                                            <tr>
-                                                <td data-label="Type"><span class="badge ${levelBadgeClass(g.level, g.outcome)}">${escapeHtml(g.outcome && g.outcome !== 'ok' ? g.outcome : g.level)}</span></td>
-                                                <td data-label="Message" class="log-message-cell">${escapeHtml(g.message)}</td>
-                                                <td data-label="Hits"><strong>${formatCompactNumber(g.occurrence_count)}</strong></td>
-                                                <td data-label="Last Seen" style="white-space: nowrap;">${formatRelativeTime(g.last_seen_at)}</td>
-                                            </tr>
-                                        `).join('')}
-                                    </tbody>
-                                </table>
-                            </div>
-                        </div>
-                        ` : ''}
                     </section>
 
                     <!-- Row 2: D1 SQL Database Panel (Conditional) -->
@@ -704,15 +712,6 @@ export async function applicationDashboardView(params) {
                 });
             });
 
-            const openErrorLogsBtn = container.querySelector('#open-error-logs-btn');
-            if (openErrorLogsBtn) {
-                openErrorLogsBtn.addEventListener('click', () => {
-                    activeTab = 'logs';
-                    logLevel = 'error';
-                    render();
-                });
-            }
-
             container.querySelectorAll('.timeframe-btn[data-tf]').forEach(btn => {
                 btn.addEventListener('click', () => {
                     timeframe = btn.dataset.tf;
@@ -749,7 +748,7 @@ export async function applicationDashboardView(params) {
 
             if (activeTab === 'logs') {
                 const logsRoot = container.querySelector('#live-logs-root');
-                if (logsRoot) await renderLogsPanel(logsRoot);
+                if (logsRoot) await renderLogsPanel(logsRoot, mySeq);
             } else {
                 renderAllCharts(dash);
                 const summaryRoot = container.querySelector('#ai-summary-root');
