@@ -98,7 +98,13 @@ export async function applicationDashboardView(params) {
                         <div>
                             <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
                                 <h1 class="page-title">${escapeHtml(app.name)}</h1>
-                                ${app.is_shared_bucket ? '<span class="badge badge-cancelled">Shared Infrastructure</span>' : '<span class="badge badge-primary">Worker App</span>'}
+                                ${app.is_shared_bucket
+                                    ? '<span class="badge badge-cancelled">Shared Infrastructure</span>'
+                                    : app.script_name?.startsWith('pages:')
+                                        ? '<span class="badge badge-purple">Pages App</span>'
+                                        : app.script_name?.startsWith('zone:')
+                                            ? '<span class="badge badge-success">Zone Site</span>'
+                                            : '<span class="badge badge-primary">Worker App</span>'}
                                 ${app.status === 'archived' ? '<span class="badge badge-closed">Archived</span>' : ''}
                             </div>
                             <p class="page-subtitle">

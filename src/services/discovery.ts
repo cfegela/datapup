@@ -537,7 +537,7 @@ export async function runAccountDiscovery(
     });
   }
 
-  // Zones mapped to scripts via routes or custom domains (or shared bucket if unmapped)
+  // Zones mapped to scripts via routes/custom domains, or to Pages projects, or promoted to standalone Zone Applications
   const scriptsByZoneId = new Map<string, string[]>();
   for (const [script, zIds] of Object.entries(scan.zoneIdsByScript)) {
     for (const zId of zIds) {
@@ -546,10 +546,119 @@ export async function runAccountDiscovery(
     }
   }
 
+  // Register Cloudflare Pages projects (if accessible) as Applications and match their domains to zones
+  const pagesScriptByZoneName = new Map<string, string>();
+  for (const proj of scan.pagesProjects || []) {
+    const pageKey = `pages:${proj.name}`;
+    activeScripts.add(pageKey);
+    const existingAppId = appIdByScript.get(pageKey);
+    const appId = existingAppId || crypto.randomUUID();
+    appIdByScript.set(pageKey, appId);
+
+    const domains = Array.isArray(proj.domains) ? proj.domains : [];
+    for (const d of domains) {
+      const host = d.toLowerCase();
+      pagesScriptByZoneName.set(host, pageKey);
+      // Map apex domain as well (e.g. www.highpeaksaudio.com -> highpeaksaudio.com)
+      const parts = host.split('.');
+      if (parts.length > 2) {
+        pagesScriptByZoneName.set(parts.slice(-2).join('.'), pageKey);
+      }
+    }
+
+    if (existingAppId) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE applications
+             SET status = 'active', custom_domains_json = ?, last_seen_at = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(JSON.stringify(domains), now, now, appId)
+      );
+    } else {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO applications (
+               id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket,
+               status, routes_json, custom_domains_json, cf_created_at,
+               last_seen_at, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 0, 'active', '[]', ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            appId,
+            account.organization_id,
+            account.id,
+            proj.name,
+            pageKey,
+            JSON.stringify(domains),
+            proj.created_on ?? null,
+            now,
+            now,
+            now
+          )
+      );
+    }
+  }
+
   for (const zone of scan.zones) {
     const attachedScripts = scriptsByZoneId.get(zone.id) || [];
-    const targetScript = attachedScripts.length === 1 ? attachedScripts[0] : null;
-    const confidence: MatchConfidence = targetScript ? 'high' : 'low';
+    const zoneLower = zone.name.toLowerCase();
+    let targetScript: string | null = null;
+    let confidence: MatchConfidence = 'low';
+
+    if (attachedScripts.length === 1) {
+      targetScript = attachedScripts[0];
+      confidence = 'high';
+    } else if (pagesScriptByZoneName.has(zoneLower)) {
+      targetScript = pagesScriptByZoneName.get(zoneLower)!;
+      confidence = 'high';
+    } else if (attachedScripts.length === 0) {
+      // Standalone Cloudflare Zone (no Worker/Pages attached): promote to its own Application
+      // so domain-level sites (like highpeaksaudio.com) get a dedicated dashboard instead of Shared Infrastructure.
+      const zoneKey = `zone:${zone.id}`;
+      activeScripts.add(zoneKey);
+      const existingAppId = appIdByScript.get(zoneKey);
+      const appId = existingAppId || crypto.randomUUID();
+      appIdByScript.set(zoneKey, appId);
+
+      if (existingAppId) {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE applications
+               SET name = ?, status = 'active', custom_domains_json = ?, last_seen_at = ?, updated_at = ?
+               WHERE id = ?`
+            )
+            .bind(zone.name, JSON.stringify([zone.name]), now, now, appId)
+        );
+      } else {
+        statements.push(
+          db
+            .prepare(
+              `INSERT INTO applications (
+                 id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket,
+                 status, routes_json, custom_domains_json, last_seen_at, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, 0, 'active', '[]', ?, ?, ?, ?)`
+            )
+            .bind(
+              appId,
+              account.organization_id,
+              account.id,
+              zone.name,
+              zoneKey,
+              JSON.stringify([zone.name]),
+              now,
+              now,
+              now
+            )
+        );
+      }
+
+      targetScript = zoneKey;
+      confidence = 'high';
+    }
 
     pendingResources.push({
       resourceType: 'zone',

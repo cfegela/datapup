@@ -212,7 +212,10 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       if (url.includes('/zones?account.id=')) {
         return mockJson({
           success: true,
-          result: [{ id: 'zone-1', name: 'example.com', account: { id: CF_ACCOUNT_ID } }],
+          result: [
+            { id: 'zone-1', name: 'example.com', account: { id: CF_ACCOUNT_ID } },
+            { id: 'zone-hpa', name: 'highpeaksaudio.com', account: { id: CF_ACCOUNT_ID } },
+          ],
         });
       }
       if (url.endsWith('/zones/zone-1/workers/routes')) {
@@ -220,6 +223,12 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
           success: true,
           result: [{ id: 'r1', pattern: 'api.example.com/*', script: 'api-gateway' }],
         });
+      }
+      if (url.endsWith('/zones/zone-hpa/workers/routes')) {
+        return mockJson({ success: true, result: [] });
+      }
+      if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/pages/projects`)) {
+        return mockJson({ success: true, result: [] });
       }
       if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/workers/domains`)) {
         return mockJson({ success: true, result: [] });
@@ -229,19 +238,21 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
 
     // Phase 1 discovery
     const summary1 = await runAccountDiscovery(env.DB, env, account, mockFetch);
-    expect(summary1.applications_active).toBe(3); // api-gateway, worker-temp, __shared__
+    expect(summary1.applications_active).toBe(4); // api-gateway, worker-temp, zone:zone-hpa, __shared__
     expect(summary1.warnings).toHaveLength(0);
 
     const apps1 = await env.DB.prepare(
-      `SELECT id, script_name, is_shared_bucket, status FROM applications WHERE cf_account_record_id = ?`
+      `SELECT id, name, script_name, is_shared_bucket, status FROM applications WHERE cf_account_record_id = ?`
     )
       .bind(account.id)
-      .all<{ id: string; script_name: string; is_shared_bucket: number; status: string }>();
+      .all<{ id: string; name: string; script_name: string; is_shared_bucket: number; status: string }>();
 
     const apiGatewayApp = apps1.results.find((a) => a.script_name === 'api-gateway')!;
     const sharedApp = apps1.results.find((a) => a.script_name === SHARED_BUCKET_SCRIPT)!;
+    const hpaApp = apps1.results.find((a) => a.script_name === 'zone:zone-hpa')!;
     expect(apiGatewayApp).toBeDefined();
     expect(sharedApp).toBeDefined();
+    expect(hpaApp).toMatchObject({ name: 'highpeaksaudio.com', is_shared_bucket: 0 });
 
     const resources = await env.DB.prepare(
       `SELECT resource_type, resource_id, app_id, match_confidence FROM discovered_resources WHERE cf_account_record_id = ?`

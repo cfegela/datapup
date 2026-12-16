@@ -95,8 +95,17 @@ export interface CfCustomDomain {
   environment?: string;
 }
 
+export interface CfPagesProject {
+  id?: string;
+  name: string;
+  subdomain?: string;
+  domains?: string[];
+  created_on?: string;
+}
+
 export interface AccountScanResult {
   workers: CfWorkerScript[];
+  pagesProjects: CfPagesProject[];
   d1Databases: CfD1Database[];
   r2Buckets: CfR2Bucket[];
   doNamespaces: CfDurableObjectNamespace[];
@@ -337,12 +346,21 @@ export class CloudflareClient {
     return { ok: true, domains: Array.isArray(res.data?.result) ? res.data!.result : [] };
   }
 
+  async listPagesProjects(cfAccountId: string): Promise<{ ok: boolean; projects: CfPagesProject[]; error?: string }> {
+    const res = await this.restGet<CfPagesProject[]>(
+      `/accounts/${encodeURIComponent(cfAccountId)}/pages/projects`
+    );
+    if (!res.ok) return { ok: false, projects: [], error: res.error };
+    return { ok: true, projects: Array.isArray(res.data?.result) ? res.data!.result : [] };
+  }
+
   async scanAccount(cfAccountId: string): Promise<AccountScanResult> {
     const warnings: string[] = [];
     const permissions: Record<string, boolean> = {};
 
-    const [workersRes, d1Res, r2Res, doRes, zonesRes, domainsRes] = await Promise.all([
+    const [workersRes, pagesRes, d1Res, r2Res, doRes, zonesRes, domainsRes] = await Promise.all([
       this.listWorkers(cfAccountId),
+      this.listPagesProjects(cfAccountId),
       this.listD1Databases(cfAccountId),
       this.listR2Buckets(cfAccountId),
       this.listDurableObjectNamespaces(cfAccountId),
@@ -351,6 +369,7 @@ export class CloudflareClient {
     ]);
 
     permissions.workers_scripts = workersRes.ok;
+    permissions.pages = pagesRes.ok;
     permissions.d1 = d1Res.ok;
     permissions.r2 = r2Res.ok;
     permissions.durable_objects = doRes.ok;
@@ -400,6 +419,7 @@ export class CloudflareClient {
 
     return {
       workers: workersRes.scripts,
+      pagesProjects: pagesRes.ok ? pagesRes.projects : [],
       d1Databases: d1Res.databases,
       r2Buckets: r2Res.buckets,
       doNamespaces: doRes.namespaces,
