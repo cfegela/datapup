@@ -84,7 +84,6 @@ export async function accountsListView() {
                                         <td data-label="Actions">
                                             <div class="actions">
                                                 <button type="button" class="btn btn-secondary btn-sm" data-acct-action="discover" data-id="${a.id}">Discover</button>
-                                                <button type="button" class="btn btn-secondary btn-sm" data-acct-action="poll" data-id="${a.id}">Poll Now</button>
                                                 <button type="button" class="btn btn-secondary btn-sm" data-acct-action="verify" data-id="${a.id}">Verify</button>
                                                 <a href="/accounts/${a.id}/edit" class="btn btn-secondary btn-sm">Edit</a>
                                                 <button type="button" class="btn btn-danger btn-sm" data-acct-action="delete" data-id="${a.id}" data-name="${escapeHtml(a.name)}">Delete</button>
@@ -113,10 +112,6 @@ export async function accountsListView() {
                         if (acctAction === 'discover') {
                             const res = await api.discoverAccount(id);
                             statusEl.innerHTML = `<div class="form-success">Auto-discovery complete: ${res.applications_active} active app(s), ${res.resources_active} active resource(s)${res.warnings?.length ? ` (${res.warnings.length} warning(s))` : ''}.</div>`;
-                        } else if (acctAction === 'poll') {
-                            const res = await api.pollAccount(id, 'all');
-                            const pts = (res.fast?.points_written ?? 0) + (res.slow?.points_written ?? 0);
-                            statusEl.innerHTML = `<div class="form-success">Telemetry poll complete: ${pts} metric point(s) ingested, ${res.alerts?.alerts_opened ?? 0} alert(s) opened.</div>`;
                         } else if (acctAction === 'verify') {
                             const res = await api.verifyAccount(id);
                             statusEl.innerHTML = res.token_valid && res.graphql_ok
