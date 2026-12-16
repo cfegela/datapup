@@ -519,7 +519,10 @@ export async function applicationDashboardView(params) {
                             </div>
                         </div>
                         <div class="card" style="margin-top: 1.25rem;">
-                            <h3 class="card-header" style="font-size: 1rem;">Top Inefficient D1 Queries</h3>
+                            <div class="dashboard-row-header" style="margin-bottom: 0.75rem;">
+                                <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Top Inefficient D1 Queries</h3>
+                                ${panels.d1.top_slow_queries.length > 0 ? '<small style="color: var(--text-secondary);">Click any row to inspect full SQL</small>' : ''}
+                            </div>
                             ${panels.d1.top_slow_queries.length === 0
                                 ? '<p style="color: var(--text-secondary); font-size: 0.875rem;">No slow D1 queries recorded in this timeframe.</p>'
                                 : `
@@ -535,13 +538,16 @@ export async function applicationDashboardView(params) {
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            ${panels.d1.top_slow_queries.map(q => `
-                                                <tr>
-                                                    <td data-label="SQL Query" class="sql-cell">${escapeHtml(q.query_text)}</td>
+                                            ${panels.d1.top_slow_queries.map((q, idx) => `
+                                                <tr class="log-row sql-row" data-sql-idx="${idx}">
+                                                    <td data-label="SQL Query" class="sql-cell"><span class="sql-preview">${escapeHtml(q.query_text.replace(/\s+/g, ' ').trim())}</span></td>
                                                     <td data-label="Executions">${formatCompactNumber(q.execution_count)}</td>
                                                     <td data-label="Rows Read">${formatCompactNumber(q.rows_read)}</td>
                                                     <td data-label="Avg Latency">${formatMs(q.avg_duration_ms)}</td>
                                                     <td data-label="Max Latency"><strong>${formatMs(q.max_duration_ms)}</strong></td>
+                                                </tr>
+                                                <tr class="log-detail-row" data-sql-detail="${idx}" style="display: none;">
+                                                    <td colspan="5"><pre class="log-json-pre">${escapeHtml(q.query_text)}</pre></td>
                                                 </tr>
                                             `).join('')}
                                         </tbody>
@@ -729,6 +735,16 @@ export async function applicationDashboardView(params) {
                     }
                 });
             }
+
+            container.querySelectorAll('.sql-row').forEach(row => {
+                row.addEventListener('click', () => {
+                    const idx = row.dataset.sqlIdx;
+                    const detailRow = container.querySelector(`.log-detail-row[data-sql-detail="${idx}"]`);
+                    if (detailRow) {
+                        detailRow.style.display = detailRow.style.display === 'none' ? '' : 'none';
+                    }
+                });
+            });
 
             container.querySelectorAll('.reassign-select').forEach(sel => {
                 sel.addEventListener('change', async () => {

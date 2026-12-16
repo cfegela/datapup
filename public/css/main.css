@@ -779,8 +779,14 @@ tr:hover {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 0.78rem;
     max-width: 440px;
-    white-space: pre-wrap;
-    word-break: break-word;
+}
+
+.sql-preview {
+    display: block;
+    max-width: 440px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .log-message-cell {
