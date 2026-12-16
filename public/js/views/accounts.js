@@ -68,7 +68,6 @@ export async function accountsListView() {
                                         <td data-label="Account">
                                             <strong>${escapeHtml(a.name)}</strong>
                                             ${!a.is_enabled ? ' <span class="badge badge-closed">Paused</span>' : ''}
-                                            <br><code class="code-snippet">${escapeHtml(a.cf_account_id)}</code>
                                             ${a.last_error ? `<div style="color: var(--danger); font-size: 0.78rem; margin-top: 0.25rem;">${escapeHtml(a.last_error)}</div>` : ''}
                                         </td>
                                         <td data-label="Token Status">
@@ -171,13 +170,20 @@ export async function accountFormView(params, modal) {
                     <input type="text" id="name" class="form-input" required maxlength="100"
                         placeholder="e.g., Production Cloudflare" value="${account ? escapeHtml(account.name) : ''}">
                 </div>
-                ${!isEdit ? `
+                ${isEdit ? `
+                <div class="form-group">
+                    <label class="form-label" for="cf_account_id">Cloudflare Account ID</label>
+                    <input type="text" id="cf_account_id" class="form-input" readonly
+                        value="${account ? escapeHtml(account.cf_account_id) : ''}"
+                        style="background: var(--bg-gray); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;">
+                </div>
+                ` : `
                 <div class="form-group">
                     <label class="form-label" for="cf_account_id">Cloudflare Account ID *</label>
                     <input type="text" id="cf_account_id" class="form-input" required pattern="[0-9a-fA-F]{32}"
                         placeholder="32-character hex Account ID" autocomplete="off">
                 </div>
-                ` : ''}
+                `}
                 <div class="form-group" ${!isEdit ? 'style="margin-bottom: 0;"' : ''}>
                     <label class="form-label" for="api_token">${isEdit ? 'Rotate Scoped Read-Only API Token (optional)' : 'Scoped Read-Only API Token *'}</label>
                     <input type="password" id="api_token" class="form-input" ${isEdit ? '' : 'required'}
