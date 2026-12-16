@@ -407,11 +407,6 @@ export async function applicationDashboardView(params) {
                                             : '<span class="badge badge-primary">Worker App</span>'}
                                 ${app.status === 'archived' ? '<span class="badge badge-closed">Archived</span>' : ''}
                             </div>
-                            <p class="page-subtitle">
-                                Account: <strong>${escapeHtml(app.account_name || app.cf_account_id || '')}</strong>
-                                &middot; Last seen ${formatRelativeTime(app.last_seen_at)}
-                                ${app.custom_domains?.length ? ` &middot; ${app.custom_domains.map(d => escapeHtml(d)).join(', ')}` : ''}
-                            </p>
                         </div>
                         <div class="actions">
                             ${isWorkerApp ? `
