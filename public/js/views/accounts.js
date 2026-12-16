@@ -183,7 +183,11 @@ export async function accountFormView(params, modal) {
                     <label class="form-label" for="api_token">${isEdit ? 'Rotate Scoped Read-Only API Token (optional)' : 'Scoped Read-Only API Token *'}</label>
                     <input type="password" id="api_token" class="form-input" ${isEdit ? '' : 'required'}
                         placeholder="${isEdit ? 'Leave blank to keep existing encrypted token' : 'Paste Cloudflare API Token'}" autocomplete="off">
-                    <small style="color: var(--text-secondary);">Verified immediately via Cloudflare REST + GraphQL probe, then encrypted with AES-256-GCM.</small>
+                    <small style="color: var(--text-secondary);">
+                        Create a custom token in the
+                        <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" style="color: var(--primary);">Cloudflare API Tokens dashboard</a>.
+                        Verified immediately via Cloudflare REST + GraphQL probe, then encrypted with AES-256-GCM.
+                    </small>
                 </div>
                 ${isEdit ? `
                 <div class="form-group" style="margin-bottom: 0;">
