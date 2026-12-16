@@ -359,7 +359,7 @@ export async function applicationDashboardView(params) {
                     <!-- Row 1: Core Application Health & Edge Traffic (Always Rendered) -->
                     <section class="dashboard-row" id="panel-core">
                         <div class="dashboard-row-header">
-                            <h2 class="dashboard-row-title">Row 1: Application Health &amp; Edge Traffic <span class="badge badge-primary">Core</span></h2>
+                            <h2 class="dashboard-row-title">Application Health &amp; Edge Traffic <span class="badge badge-primary">Core</span></h2>
                             <small style="color: var(--text-secondary);">Zero-traffic buckets plot at 0; unpolled windows render as gaps</small>
                         </div>
                         <div class="chart-grid">
@@ -420,7 +420,7 @@ export async function applicationDashboardView(params) {
                     ${panels.d1.visible ? `
                     <section class="dashboard-row" id="panel-d1">
                         <div class="dashboard-row-header">
-                            <h2 class="dashboard-row-title">Row 2: Cloudflare D1 SQL Database <span class="badge badge-success">${panels.d1.databases.length} bound</span></h2>
+                            <h2 class="dashboard-row-title">Cloudflare D1 SQL Database <span class="badge badge-success">${panels.d1.databases.length} bound</span></h2>
                             <div class="binding-chips">
                                 ${panels.d1.databases.map(d => `<code class="code-snippet">${escapeHtml(d.name)}${d.binding_name ? ` (${escapeHtml(d.binding_name)})` : ''}</code>`).join('')}
                             </div>
@@ -483,7 +483,7 @@ export async function applicationDashboardView(params) {
                     ${panels.r2.visible ? `
                     <section class="dashboard-row" id="panel-r2">
                         <div class="dashboard-row-header">
-                            <h2 class="dashboard-row-title">Row 3: Cloudflare R2 Object Storage <span class="badge badge-warning">${panels.r2.buckets.length} bound</span></h2>
+                            <h2 class="dashboard-row-title">Cloudflare R2 Object Storage <span class="badge badge-warning">${panels.r2.buckets.length} bound</span></h2>
                             <div class="binding-chips">
                                 ${panels.r2.buckets.map(b => `<code class="code-snippet">${escapeHtml(b.name)}${b.binding_name ? ` (${escapeHtml(b.binding_name)})` : ''}</code>`).join('')}
                             </div>
@@ -512,7 +512,7 @@ export async function applicationDashboardView(params) {
                     ${panels.durable_objects.visible ? `
                     <section class="dashboard-row" id="panel-do">
                         <div class="dashboard-row-header">
-                            <h2 class="dashboard-row-title">Row 4: Durable Objects <span class="badge badge-purple">${panels.durable_objects.namespaces.length} bound</span></h2>
+                            <h2 class="dashboard-row-title">Durable Objects <span class="badge badge-purple">${panels.durable_objects.namespaces.length} bound</span></h2>
                             <div class="binding-chips">
                                 ${panels.durable_objects.namespaces.map(ns => `<code class="code-snippet">${escapeHtml(ns.name)}</code>`).join('')}
                             </div>
@@ -541,7 +541,7 @@ export async function applicationDashboardView(params) {
                     ${panels.workers_ai.visible ? `
                     <section class="dashboard-row" id="panel-ai">
                         <div class="dashboard-row-header">
-                            <h2 class="dashboard-row-title">Row 5: Workers AI <span class="badge badge-danger">${formatCompactNumber(panels.workers_ai.neuron_burn.total_neurons)} Neurons</span></h2>
+                            <h2 class="dashboard-row-title">Workers AI <span class="badge badge-danger">${formatCompactNumber(panels.workers_ai.neuron_burn.total_neurons)} Neurons</span></h2>
                         </div>
                         <div class="chart-grid">
                             <div class="chart-card">
