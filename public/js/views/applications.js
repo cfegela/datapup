@@ -1,6 +1,7 @@
 import { api } from '../api.js';
 import { auth } from '../auth.js';
 import { escapeHtml, formatRelativeTime } from '../utils/formatting.js';
+import { sortByLabel } from '../utils/helpers.js';
 
 export async function applicationsListView() {
     const container = document.getElementById('view-container');
@@ -24,8 +25,8 @@ export async function applicationsListView() {
     `;
 
     let selectedAccountId = '';
+    let selectedAppId = '';
     let includeArchived = false;
-    let searchQuery = '';
     let accounts = [];
     let apps = [];
 
@@ -38,6 +39,9 @@ export async function applicationsListView() {
             ]);
             accounts = accts;
             apps = fetchedApps;
+            if (selectedAppId && !apps.some(a => a.id === selectedAppId)) {
+                selectedAppId = '';
+            }
 
             const activeApps = apps.filter(a => a.status === 'active');
             const totalResources = activeApps.reduce((sum, a) => {
@@ -101,12 +105,17 @@ export async function applicationsListView() {
 
     function renderFilters() {
         const filtersEl = container.querySelector('#apps-filters');
+        const sortedAccounts = sortByLabel(accounts, a => a.name);
+        const sortedApps = sortByLabel(apps, a => a.name);
         filtersEl.innerHTML = `
             <select id="account-filter" class="form-select">
-                <option value="">All Cloudflare Accounts (${accounts.length})</option>
-                ${accounts.map(a => `<option value="${a.id}" ${selectedAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+                <option value="">All Accounts (${accounts.length})</option>
+                ${sortedAccounts.map(a => `<option value="${a.id}" ${selectedAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
             </select>
-            <input type="search" id="app-search" class="form-input" placeholder="Filter by application or route..." value="${escapeHtml(searchQuery)}">
+            <select id="app-filter" class="form-select">
+                <option value="">All Applications (${apps.length})</option>
+                ${sortedApps.map(a => `<option value="${a.id}" ${selectedAppId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+            </select>
             <label style="display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.875rem; color: var(--text-secondary); cursor: pointer;">
                 <input type="checkbox" id="include-archived" ${includeArchived ? 'checked' : ''}>
                 Show archived
@@ -115,31 +124,22 @@ export async function applicationsListView() {
 
         filtersEl.querySelector('#account-filter').addEventListener('change', (e) => {
             selectedAccountId = e.target.value;
+            selectedAppId = '';
             load();
+        });
+        filtersEl.querySelector('#app-filter').addEventListener('change', (e) => {
+            selectedAppId = e.target.value;
+            renderTable();
         });
         filtersEl.querySelector('#include-archived').addEventListener('change', (e) => {
             includeArchived = e.target.checked;
             load();
         });
-        filtersEl.querySelector('#app-search').addEventListener('input', (e) => {
-            searchQuery = e.target.value.trim().toLowerCase();
-            renderTable();
-        });
     }
 
     function renderTable() {
         const contentEl = container.querySelector('#apps-content');
-        const filtered = apps.filter((app) => {
-            if (!searchQuery) return true;
-            const hay = [
-                app.name,
-                app.script_name,
-                app.account_name || '',
-                ...(app.routes || []),
-                ...(app.custom_domains || []),
-            ].join(' ').toLowerCase();
-            return hay.includes(searchQuery);
-        });
+        const filtered = selectedAppId ? apps.filter((app) => app.id === selectedAppId) : apps;
 
         if (filtered.length === 0) {
             contentEl.innerHTML = `

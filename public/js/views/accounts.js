@@ -52,7 +52,7 @@ export async function accountsListView() {
             listEl.innerHTML = `
                 <div class="card">
                     <div class="table-container">
-                        <table>
+                        <table class="accounts-table">
                             <thead>
                                 <tr>
                                     <th>Account</th>

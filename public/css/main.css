@@ -748,6 +748,22 @@ tr:hover {
     word-break: break-word;
 }
 
+.accounts-table th:nth-child(2),
+.accounts-table th:nth-child(3),
+.accounts-table td[data-label="Token Status"],
+.accounts-table td[data-label="Last Sync / Poll"],
+.accounts-table td[data-label="Actions"] {
+    white-space: nowrap;
+}
+
+.accounts-table .actions {
+    flex-wrap: nowrap;
+}
+
+.accounts-table .btn {
+    white-space: nowrap;
+}
+
 .manage-section {
     scroll-margin-top: 1rem;
 }
@@ -861,6 +877,10 @@ tr:hover {
     table td:first-child::before,
     table td:last-child::before {
         display: none;
+    }
+
+    .accounts-table .actions {
+        flex-wrap: wrap;
     }
 
     .app-modal {
