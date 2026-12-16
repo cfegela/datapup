@@ -1,0 +1,12 @@
+# Security headers for static assets and SPA pages (served without running the
+# Worker). API responses get theirs from src/middleware/security.ts.
+#
+# CSP notes: no inline scripts or inline event handlers are allowed; inline
+# styles are, because views use style="" attributes. Icons load from jsDelivr.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.jsdelivr.net; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
+  Strict-Transport-Security: max-age=31536000

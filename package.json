@@ -1,0 +1,35 @@
+{
+  "name": "datapup",
+  "version": "1.0.0",
+  "description": "datapup.io — Pull-Only Cloudflare Monitoring & Auto-Discovery on Cloudflare Workers (Hono + D1 SQLite + Static Assets)",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:debug": "wrangler dev --inspector-port 9229",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "cf-typegen": "wrangler types",
+    "test": "vitest run",
+    "test:watch": "vitest watch",
+    "test:web": "vitest run --config vitest.web.config.ts",
+    "test:all": "npm test && npm run test:web",
+    "db:migrate:local": "wrangler d1 migrations apply datapup-db --local -y",
+    "db:migrate:remote": "wrangler d1 migrations apply datapup-db --remote",
+    "db:seed:local": "wrangler d1 execute datapup-db --local --file=./scripts/seed.sql",
+    "db:seed:remote": "wrangler d1 execute datapup-db --remote --file=./scripts/seed.sql",
+    "db:reset:local": "rm -rf .wrangler/state/v3/d1 && npm run db:migrate:local && npm run db:seed:local",
+    "db:query": "wrangler d1 execute datapup-db --local --command"
+  },
+  "dependencies": {
+    "hono": "^4.13.19"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/workers-types": "^5.20261119.1",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.8.3",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.166.0"
+  }
+}

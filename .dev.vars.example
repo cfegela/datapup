@@ -1,0 +1,10 @@
+# Local development secrets for `wrangler dev`
+# Copy this file to `.dev.vars` (never commit `.dev.vars`)
+# Generate production secrets with: openssl rand -base64 32
+
+ENVIRONMENT=development
+JWT_ACCESS_SECRET=local-dev-access-secret-change-in-production-32bytes
+JWT_ACCESS_EXPIRY_MIN=15
+JWT_REFRESH_EXPIRY_DAY=7
+# 32-byte base64-encoded AES-256-GCM key for encrypting Cloudflare API tokens
+TOKEN_ENCRYPTION_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=

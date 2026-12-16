@@ -1,0 +1,204 @@
+﻿Datapup.io — Pull-Only Cloudflare Monitoring & Auto-Discovery Architecture Plan
+A lightweight, zero-instrumentation telemetry platform engineered specifically for Cloudflare-native stacks.
+1. Overview & Design Philosophy
+Datapup.io provides an agentless, cost-effective alternative to heavy APM suites like Datadog for engineering teams deployed on Cloudflare. Modern serverless edge architectures—comprising Cloudflare Workers, Static Assets, D1 SQL databases, R2 object storage, Durable Objects, and Workers AI—generate rich internal operational metrics exposed via Cloudflare edge control planes.
+
+
+* Agentless Operation: Target applications require no SDK imports, monkey-patched runtime handlers, or wrapper functions. Operational overhead on target Worker execution is zero.
+* Pull-Only Ingestion: Telemetry is gathered exclusively via Cloudflare GraphQL Analytics and REST configuration APIs using scheduled workers.
+* Auto-Discovery by Default: A user links an account once via a scoped API Token. Datapup enumerates resources, infers cross-service topologies via binding inspection, and auto-provisions standardized per-application dashboards and alerts.
+2. Onboarding & Least-Privilege Authentication
+User Onboarding Flow
+1. Credentials Entry: The user provides their Cloudflare Account ID and a scoped, read-only Cloudflare API Token.
+2. Immediate Verification: Datapup verifies validity against GET https://api.cloudflare.com/client/v4/user/tokens/verify.
+3. Connectivity Probe: A lightweight GraphQL test query verifies that Account Analytics permissions are operational.
+4. Encryption & Storage: Upon validation, tokens are encrypted with AES-256-GCM using an internal KMS key before insertion into the database.
+Scoped Cloudflare API Token Matrix
+Permission Name
+	Context
+	Access Level
+	Purpose
+	Account Analytics
+	Account
+	Read
+	Core telemetry across Workers, D1, R2, DO, and Workers AI via GraphQL
+	Zone Analytics
+	Zone (All or Specific)
+	Read
+	Edge HTTP metrics, domain-level 404 tracking, and static asset cache telemetry
+	Workers Scripts
+	Account
+	Read
+	Discover scripts, custom domains, routes, and declared environment bindings
+	D1
+	Account
+	Read
+	Enumerate D1 databases, UUIDs, and metadata
+	Workers R2 Storage
+	Account
+	Read
+	Enumerate R2 storage buckets and configurations
+	Workers KV Storage / Durable Objects
+	Account
+	Read
+	Discover Durable Object namespaces via DO Namespace REST endpoints
+	Zones
+	Account
+	Read
+	Map incoming edge routes and custom domain hostnames to Worker applications
+	3. Account Auto-Discovery & Application Grouping Engine
+The discovery engine runs upon initial onboarding and periodically every 15 to 30 minutes via background cron triggers.
+
+
++-------------------------------------------------------------+
+| Cloudflare Account REST API Scan                           |
+| (Workers Scripts, D1 DBs, R2 Buckets, DO Namespaces, Zones) |
++------------------------------+------------------------------+
+                               |
+                               v
++-------------------------------------------------------------+
+| Topology & Binding Engine                                   |
+| 1. Direct Bindings (D1, R2, DO, AI)                         |
+| 2. Heuristic Matching (Name/Prefix/Suffix)                  |
+| 3. Unassigned Bucket (Shared Infrastructure)                |
++------------------------------+------------------------------+
+                               |
+                               v
++-------------------------------------------------------------+
+| App Registry & Provisioner                                  |
+| (Upsert App Entities, Synthesize Modular Dynamic Dashboards)|
++-------------------------------------------------------------+
+Resource Enumeration Endpoints
+* Worker Scripts: GET /accounts/{account_id}/workers/scripts (parses script name, creation/modification timestamps, routes, and bindings).
+* D1 Databases: GET /accounts/{account_id}/d1/database (extracts database UUIDs, names, and state).
+* R2 Buckets: GET /accounts/{account_id}/r2/buckets (extracts bucket names and creation dates).
+* Durable Object Namespaces: GET /accounts/{account_id}/workers/durable_objects/namespaces (extracts namespace IDs, script associations, and class names).
+* Zones & Routes: GET /zones and GET /zones/{zone_id}/workers/routes (maps external domain traffic to Worker scripts).
+Application Topology Grouping Rules
+1. Primary Anchor: Each deployed Cloudflare Worker script is registered as an distinct Application.
+2. Direct Binding Mapping (Confidence: High): The scanner inspects script bindings for references to D1 database UUIDs, R2 bucket names, Durable Object namespace IDs, and Workers AI flags. Associated resources are assigned directly to that Worker's Application ID.
+3. Naming Heuristic Fallback (Confidence: Medium): Resources lacking explicit script bindings are evaluated against the Worker script name via substring matching (e.g., api-gateway, api-gateway-db, api-gateway-cache).
+4. Shared/Unassigned Resource Bucket (Confidence: Low): Any database, bucket, or DO namespace unattached to a single application is routed to an "Account Shared Infrastructure" dashboard to guarantee zero metric blind spots.
+5. Lifecycle State Handling: Discovered resources are marked active. If an entity disappears during a sync, it transitions to archived to retain historic telemetry without corrupting live monitoring rollups.
+4. Pull-Only Telemetry Pipeline
+All telemetry is ingested via POST https://api.cloudflare.com/client/v4/graphql. Datapup employs a two-tier polling cadence designed to respect Cloudflare's rate limit of 300 GraphQL queries per 5-minute rolling window per user.
+Telemetry Polling Architecture
+Poller
+	Cadence
+	GraphQL Target Datasets
+	Captured Metric Dimensions
+	Fast Poller
+	1–2 min
+	workersInvocationsAdaptivehttpRequestsAdaptiveGroupsd1AnalyticsAdaptiveGroupsdurableObjectsInvocationsAdaptiveGroupsaiInferenceAdaptiveGroups
+	Total invocations, errors, subrequests, CPU time (P50/P99), wall time (P50/P99), edge status (2xx/4xx/5xx), cache hits, D1 read/write operations, row counts, D1 P90 batch latency, DO requests, DO memory (P50-P999), AI inference count, AI error count, AI Neurons burned
+	Slow Poller
+	15–60 min
+	d1StorageAdaptiveGroupsd1QueriesAdaptiveGroupsr2OperationsAdaptiveGroupsr2StorageAdaptiveGroupsr2BandwidthUsageAdaptiveGroupsdurableObjectsStorageGroups
+	D1 total database size, top slow D1 queries (execution count, rows scanned, duration), R2 Class A/B operation breakdown, R2 object count, R2 payload size, R2 bandwidth (transfers >= 100 KiB), DO persistent storage size
+	Ingestion Normalization & Storage Schema
+Data points returned from the Cloudflare GraphQL API are extracted and normalized into a unified, append-only time-series stream:
+
+
+CREATE TABLE metric_points (
+    account_id   TEXT NOT NULL,
+    app_id       TEXT NOT NULL,
+    resource_type TEXT NOT NULL, -- 'worker' | 'd1' | 'r2' | 'durable_object' | 'ai'
+    resource_id   TEXT NOT NULL, -- script_name, db_uuid, bucket_name, namespace_id
+    metric_name   TEXT NOT NULL, -- e.g. 'cpu_time_p99', 'rows_read', 'neurons'
+    bucket_ts     INTEGER NOT NULL, -- Epoch second bucket (1m or 15m)
+    metric_value  REAL NOT NULL,
+    tags_json     TEXT,          -- JSON string for dimensions (e.g. status code, model)
+    PRIMARY KEY (resource_id, metric_name, bucket_ts)
+);
+
+* Idempotency: Ingestion uses INSERT ... ON CONFLICT(resource_id, metric_name, bucket_ts) DO UPDATE SET metric_value = excluded.metric_value to guarantee that overlapping query intervals do not duplicate metric counts.
+5. Standardized Application Dashboard Specification
+Every detected application receives a standardized dashboard dynamically assembled based on detected bindings:
+Row 1: Application Health & Edge Traffic (Core — Always Rendered)
+* Traffic & Errors: Dual-axis chart displaying total requests alongside Error Rate percentage.
+* HTTP Response Breakdown: Stacked bar chart showing 2xx, 3xx, 4xx (highlighting Static Asset missing files), and 5xx responses.
+* Runtime Execution Latency: CPU Time (P50, P99) contrasted against Wall Time (P50, P99) to pinpoint compute vs. I/O-bound bottlenecks.
+* Egress Subrequests: Line chart displaying external fetch calls dispatched per invocation window.
+Row 2: Cloudflare D1 SQL Database Panel (Conditional: Attached D1 Databases)
+* Query Throughput: Read operations vs. Write operations per minute.
+* Row Scan Volume: Total Rows Read vs. Total Rows Written (identifies index scan issues).
+* Latency & Footprint: D1 Query Batch P90 latency (ms) combined with current database payload size versus plan limit.
+* Top Inefficient Queries: Tabular view of slow queries displaying query text, total execution counts, rows read, and max latency.
+Row 3: Cloudflare R2 Object Storage Panel (Conditional: Attached R2 Buckets)
+* Storage Footprint: Total payload bytes and cumulative object count.
+* API Action Breakdown: Class A operations (PutObject, ListObjects) vs. Class B operations (GetObject).
+* Bandwidth Metrics: Ingress and egress byte volumes for payloads >= 100 KiB.
+Row 4: Durable Objects Panel (Conditional: Attached DO Namespaces)
+* Invocations: Request throughput across namespace instances.
+* Isolate Memory Tracking: Memory consumption distributions (P50, P95, P999) to detect long-running memory leaks.
+* Storage Growth: Total persistent storage utilization in bytes.
+Row 5: Workers AI Panel (Conditional: Detected AI Inference Activity)
+* Inference Rate & Reliability: Requests per model paired with failed inference attempts.
+* Neuron Burn Rate: Aggregated Neuron units consumed per minute/hour against billing allowances.
+6. Default Alert Rules & Guardrails
+Default Out-of-the-Box Rules
+Alert Identifier
+	Target Metric & Condition
+	Threshold Window
+	Default Severity
+	worker_error_spike
+	Error Rate (errors / requests) > 2.0%
+	5 Consecutive Minutes
+	Critical
+	static_asset_404_surge
+	404 Status Ratio > 5.0% of total edge requests
+	3 Consecutive Minutes
+	High
+	d1_scan_inefficiency
+	Ratio of rowsRead / readQueries > 250
+	10 Consecutive Minutes
+	Medium
+	d1_storage_warning
+	Database size exceeds 85% of allocated tier
+	Single Evaluation
+	Medium
+	r2_storage_threshold
+	Bucket storage size exceeds configured soft quota
+	Single Evaluation
+	Low
+	do_memory_leak_creep
+	memoryUsageBytesP99 monotonically increases
+	3 Consecutive Hours
+	High
+	ai_burn_exceeded
+	Hourly Neuron consumption exceeds budget ceiling
+	1 Hour Window
+	Medium
+	Platform Operational Guardrails
+* Adaptive Bit Rate (ABR) Handling: Cloudflare GraphQL queries utilize Adaptive Bit Rate sampling during high-volume periods. Datapup detects sampling fields (sampleInterval) and scales metric values to ensure operational dashboards reflect actual traffic.
+* Sparse Window Resolution: UI charts explicitly handle zero-fill versus null-fill. Intervals with zero traffic are rendered at baseline 0, whereas missing telemetry windows (e.g., poller outages) are visually represented as gaps.
+* GraphQL Limits & Batching: Datapup respects the query limits exposed via the schema Settings query (notOlderThan and maxDuration), packaging multiple account dataset queries into consolidated, single-payload GraphQL calls.
+7. Implementation Stack & Phased Rollout Plan
+Architecture Stack
+* Runtime & Scheduler: Cloudflare Workers running on Cron Triggers (*/1 * * * * for Fast Poller, */15 * * * * for Slow Poller and Auto-Discovery).
+* Metadata & Cache Store: Cloudflare D1 for application registry, auth credentials, alert definitions, and aggregated metrics.
+* Frontend Presentation: Static HTML/JS bundled with Chart.js, reading standardized JSON configuration objects emitted by the Worker API.
+Phased Roadmap
++------------------------------------------------------------+
+| Phase 1: Foundation (Weeks 1-2)                           |
+| - Token validation & encryption engine                     |
+| - REST discovery for Workers, D1, R2, DO, and Zones       |
+| - Topology association engine & D1 schema setup            |
++------------------------------+-----------------------------+
+                               |
+                               v
++------------------------------------------------------------+
+| Phase 2: Ingestion Engine (Weeks 3-4)                      |
+| - GraphQL Fast Poller Worker (1-minute cadence)            |
+| - GraphQL Slow Poller Worker (15-minute cadence)           |
+| - Sampling compensation (ABR) & idempotent upsert logic    |
++------------------------------+-----------------------------+
+                               |
+                               v
++------------------------------------------------------------+
+| Phase 3: Presentation & Alerting (Weeks 5-6)               |
+| - Dynamic per-app dashboard JSON generator                 |
+| - Responsive UI frontend rendering bound resource rows    |
+| - Rule evaluation engine & outbound webhook notifications   |
++------------------------------------------------------------+
+

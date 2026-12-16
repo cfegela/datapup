@@ -1,0 +1,526 @@
+import { applyD1Migrations, env, SELF } from 'cloudflare:test';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { hashPassword } from '../src/auth/password';
+import { setCloudflareFetch } from '../src/cloudflare/client';
+import { applyAbrScaling, clampWindowToLimits } from '../src/cloudflare/graphql';
+import { encryptSecret } from '../src/crypto/tokenCrypto';
+import { mapCloudflareAccountWithSecret } from '../src/db/mappers';
+import { evaluateAccountAlerts } from '../src/services/alerts';
+import { buildApplicationDashboard } from '../src/services/dashboards';
+import {
+  matchResourceByHeuristic,
+  runAccountDiscovery,
+  SHARED_BUCKET_SCRIPT,
+} from '../src/services/discovery';
+import { runFastPoll, runSlowPoll, upsertMetricPoints } from '../src/services/poller';
+
+const BASE = 'http://localhost';
+const CF_ACCOUNT_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+
+async function setupOrgAndAccount() {
+  const orgId = crypto.randomUUID();
+  const userId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO organizations (id, name, description, created_at, updated_at) VALUES (?, 'Pipeline Org', '', ?, ?)`
+    ).bind(orgId, now, now),
+    env.DB.prepare(
+      `INSERT INTO users (id, email, password_hash, role, first_name, last_name, is_active, must_change_password, organization_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'org_admin', 'Pipe', 'Admin', 1, 0, ?, ?, ?)`
+    ).bind(userId, `pipe-${orgId}@example.com`, await hashPassword('Pipe!Pass123'), orgId, now, now),
+  ]);
+
+  const enc = await encryptSecret('cf-test-read-token', env.TOKEN_ENCRYPTION_KEY);
+  const acctRecordId = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO cloudflare_accounts (
+       id, organization_id, name, cf_account_id, encrypted_token, token_iv,
+       token_status, permissions_json, is_enabled, created_at, updated_at
+     ) VALUES (?, ?, 'Prod CF', ?, ?, ?, 'valid', '{"account_analytics":true}', 1, ?, ?)`
+  )
+    .bind(acctRecordId, orgId, CF_ACCOUNT_ID, enc.ciphertext, enc.iv, now, now)
+    .run();
+
+  const row = await env.DB.prepare(`SELECT * FROM cloudflare_accounts WHERE id = ?`)
+    .bind(acctRecordId)
+    .first<Record<string, unknown>>();
+
+  return {
+    orgId,
+    userId,
+    account: mapCloudflareAccountWithSecret(row!),
+  };
+}
+
+function mockJson(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () => {
+  beforeAll(async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  });
+
+  afterEach(() => {
+    setCloudflareFetch(null);
+  });
+
+  it('applies ABR sampling scaling and clamps GraphQL query windows', () => {
+    expect(applyAbrScaling(50, 10)).toBe(500);
+    expect(applyAbrScaling(50, 1)).toBe(50);
+    expect(applyAbrScaling(50, undefined)).toBe(50);
+
+    const nowSec = 1_700_000_000;
+    const clamped = clampWindowToLimits(
+      nowSec - 10 * 3600,
+      nowSec + 500,
+      { notOlderThanSec: 24 * 3600, maxDurationSec: 3600 },
+      nowSec
+    );
+    expect(clamped.endSec).toBe(nowSec);
+    expect(clamped.endSec - clamped.startSec).toBe(3600);
+  });
+
+  it('matches resources via naming heuristic fallback accurately', () => {
+    const scripts = ['api-gateway', 'billing', 'web'];
+    expect(matchResourceByHeuristic('api-gateway-db', scripts)).toBe('api-gateway');
+    expect(matchResourceByHeuristic('billing_uploads', scripts)).toBe('billing');
+    expect(matchResourceByHeuristic('unrelated-orphan-bucket', scripts)).toBeNull();
+  });
+
+  it('runs onboarding verification via HTTP route and never exposes encrypted tokens', async () => {
+    setCloudflareFetch(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/user/tokens/verify')) {
+        return mockJson({ success: true, result: { id: 'tok1', status: 'active' } });
+      }
+      if (url.endsWith('/graphql')) {
+        return mockJson({ data: { viewer: { accounts: [{ accountTag: CF_ACCOUNT_ID }] } } });
+      }
+      return mockJson({ success: false }, 404);
+    });
+
+    // Seed org + login
+    const orgId = crypto.randomUUID();
+    const email = `onboard-${Date.now()}@example.com`;
+    const now = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO organizations (id, name, description, created_at, updated_at) VALUES (?, 'Onboard Org', '', ?, ?)`).bind(orgId, now, now),
+      env.DB.prepare(
+        `INSERT INTO users (id, email, password_hash, role, first_name, last_name, is_active, must_change_password, organization_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'org_admin', 'On', 'Board', 1, 0, ?, ?, ?)`
+      ).bind(crypto.randomUUID(), email, await hashPassword('Onboard!Pass1'), orgId, now, now),
+    ]);
+
+    const loginRes = await SELF.fetch(`${BASE}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: 'Onboard!Pass1' }),
+    });
+    const { access_token } = (await loginRes.json()) as { access_token: string };
+
+    const linkRes = await SELF.fetch(`${BASE}/api/v1/accounts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${access_token}`,
+      },
+      body: JSON.stringify({
+        name: 'Staging CF',
+        cf_account_id: CF_ACCOUNT_ID,
+        api_token: 'cf-live-readonly-token',
+        skip_initial_discovery: true,
+      }),
+    });
+    expect(linkRes.status).toBe(201);
+    const body = (await linkRes.json()) as { account: Record<string, unknown> };
+    expect(body.account.cf_account_id).toBe(CF_ACCOUNT_ID);
+    expect(body.account.token_status).toBe('valid');
+    expect(body.account.encrypted_token).toBeUndefined();
+    expect(body.account.token_iv).toBeUndefined();
+    expect(body.account.api_token).toBeUndefined();
+  });
+
+  it('auto-discovers topology (direct binding, heuristic, shared bucket) and archives disappeared resources', async () => {
+    const { orgId, account } = await setupOrgAndAccount();
+
+    let phase = 1;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/workers/scripts`)) {
+        const scripts =
+          phase === 1
+            ? [
+                {
+                  id: 'api-gateway',
+                  created_on: '2026-01-01T00:00:00Z',
+                  bindings: [
+                    { name: 'DB', type: 'd1', id: 'd1-direct-uuid' },
+                    { name: 'AI', type: 'ai' },
+                  ],
+                },
+                { id: 'worker-temp', created_on: '2026-01-02T00:00:00Z', bindings: [] },
+              ]
+            : [
+                {
+                  id: 'api-gateway',
+                  created_on: '2026-01-01T00:00:00Z',
+                  bindings: [{ name: 'DB', type: 'd1', id: 'd1-direct-uuid' }],
+                },
+              ];
+        return mockJson({ success: true, result: scripts });
+      }
+      if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/d1/database`)) {
+        return mockJson({
+          success: true,
+          result: [
+            { uuid: 'd1-direct-uuid', name: 'prod-primary-db', file_size: 1024000 },
+            { uuid: 'd1-heur-uuid', name: 'api-gateway-analytics', file_size: 512000 },
+            { uuid: 'd1-shared-uuid', name: 'central-audit-log', file_size: 256000 },
+          ],
+        });
+      }
+      if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/r2/buckets`)) {
+        return mockJson({
+          success: true,
+          result: { buckets: [{ name: 'api-gateway-assets' }, { name: 'shared-backups' }] },
+        });
+      }
+      if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/workers/durable_objects/namespaces`)) {
+        return mockJson({
+          success: true,
+          result: [{ id: 'do-ns-1', name: 'rate-limiter', script: 'api-gateway', class: 'RateLimiter' }],
+        });
+      }
+      if (url.includes('/zones?account.id=')) {
+        return mockJson({
+          success: true,
+          result: [{ id: 'zone-1', name: 'example.com', account: { id: CF_ACCOUNT_ID } }],
+        });
+      }
+      if (url.endsWith('/zones/zone-1/workers/routes')) {
+        return mockJson({
+          success: true,
+          result: [{ id: 'r1', pattern: 'api.example.com/*', script: 'api-gateway' }],
+        });
+      }
+      if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/workers/domains`)) {
+        return mockJson({ success: true, result: [] });
+      }
+      return mockJson({ success: false, errors: [{ message: `unmocked ${url}` }] }, 404);
+    };
+
+    // Phase 1 discovery
+    const summary1 = await runAccountDiscovery(env.DB, env, account, mockFetch);
+    expect(summary1.applications_active).toBe(3); // api-gateway, worker-temp, __shared__
+    expect(summary1.warnings).toHaveLength(0);
+
+    const apps1 = await env.DB.prepare(
+      `SELECT id, script_name, is_shared_bucket, status FROM applications WHERE cf_account_record_id = ?`
+    )
+      .bind(account.id)
+      .all<{ id: string; script_name: string; is_shared_bucket: number; status: string }>();
+
+    const apiGatewayApp = apps1.results.find((a) => a.script_name === 'api-gateway')!;
+    const sharedApp = apps1.results.find((a) => a.script_name === SHARED_BUCKET_SCRIPT)!;
+    expect(apiGatewayApp).toBeDefined();
+    expect(sharedApp).toBeDefined();
+
+    const resources = await env.DB.prepare(
+      `SELECT resource_type, resource_id, app_id, match_confidence FROM discovered_resources WHERE cf_account_record_id = ?`
+    )
+      .bind(account.id)
+      .all<{ resource_type: string; resource_id: string; app_id: string; match_confidence: string }>();
+
+    const findRes = (type: string, id: string) =>
+      resources.results.find((r) => r.resource_type === type && r.resource_id === id)!;
+
+    // Direct binding -> high confidence on api-gateway
+    expect(findRes('d1', 'd1-direct-uuid')).toMatchObject({
+      app_id: apiGatewayApp.id,
+      match_confidence: 'high',
+    });
+    // Heuristic fallback -> medium confidence on api-gateway
+    expect(findRes('d1', 'd1-heur-uuid')).toMatchObject({
+      app_id: apiGatewayApp.id,
+      match_confidence: 'medium',
+    });
+    expect(findRes('r2', 'api-gateway-assets')).toMatchObject({
+      app_id: apiGatewayApp.id,
+      match_confidence: 'medium',
+    });
+    // Unassigned -> low confidence in Account Shared Infrastructure
+    expect(findRes('d1', 'd1-shared-uuid')).toMatchObject({
+      app_id: sharedApp.id,
+      match_confidence: 'low',
+    });
+    expect(findRes('r2', 'shared-backups')).toMatchObject({
+      app_id: sharedApp.id,
+      match_confidence: 'low',
+    });
+    // DO owning script -> high confidence
+    expect(findRes('durable_object', 'do-ns-1')).toMatchObject({
+      app_id: apiGatewayApp.id,
+      match_confidence: 'high',
+    });
+    // Default 7 alert rules seeded
+    const rules = await env.DB.prepare(
+      `SELECT rule_key FROM alert_rules WHERE organization_id = ? AND cf_account_record_id = ?`
+    )
+      .bind(orgId, account.id)
+      .all<{ rule_key: string }>();
+    expect(rules.results.length).toBe(7);
+
+    // Phase 2: worker-temp disappears -> transitions to archived (never hard-deleted)
+    phase = 2;
+    const summary2 = await runAccountDiscovery(env.DB, env, account, mockFetch);
+    expect(summary2.applications_archived).toBe(1);
+    const archivedApp = await env.DB.prepare(
+      `SELECT status FROM applications WHERE cf_account_record_id = ? AND script_name = 'worker-temp'`
+    )
+      .bind(account.id)
+      .first<{ status: string }>();
+    expect(archivedApp?.status).toBe('archived');
+  });
+
+  it('polls Fast & Slow GraphQL telemetry with ABR compensation, idempotency, sparse window resolution, and triggers/resolves alerts with webhooks', async () => {
+    const { orgId, account } = await setupOrgAndAccount();
+    const nowSec = Math.floor(Date.now() / 1000 / 60) * 60;
+    const appId = crypto.randomUUID();
+    const nowIsoStr = new Date(nowSec * 1000).toISOString();
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'edge-api', 'edge-api', 0, 'active', ?, ?, ?)`
+      ).bind(appId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr),
+      env.DB.prepare(
+        `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'd1', 'db-1', 'edge-db', 'high', 'active', ?, ?, ?)`
+      ).bind(crypto.randomUUID(), orgId, account.id, appId, nowIsoStr, nowIsoStr, nowIsoStr),
+      env.DB.prepare(
+        `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'r2', 'edge-bucket', 'edge-bucket', 'high', 'active', ?, ?, ?)`
+      ).bind(crypto.randomUUID(), orgId, account.id, appId, nowIsoStr, nowIsoStr, nowIsoStr),
+      env.DB.prepare(
+        `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'zone', 'zone-edge', 'edge.example.com', 'high', 'active', ?, ?, ?)`
+      ).bind(crypto.randomUUID(), orgId, account.id, appId, nowIsoStr, nowIsoStr, nowIsoStr),
+    ]);
+
+    const t0Iso = new Date((nowSec - 60) * 1000).toISOString();
+    const graphqlFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { query?: string };
+      if (body.query?.includes('DatapupFastPoll')) {
+        return mockJson({
+          data: {
+            viewer: {
+              accounts: [
+                {
+                  workersInvocationsAdaptive: [
+                    {
+                      dimensions: { scriptName: 'edge-api', datetimeMinute: t0Iso },
+                      sum: { requests: 100, errors: 5, subrequests: 20 },
+                      quantiles: { cpuTimeP50: 4.2, cpuTimeP99: 18.5, durationP50: 25, durationP99: 80 },
+                      avg: { sampleInterval: 10 }, // ABR 10x -> 1000 reqs, 50 errs, quantiles unchanged
+                    },
+                  ],
+                  d1AnalyticsAdaptiveGroups: [
+                    {
+                      dimensions: { databaseId: 'db-1', datetimeMinute: t0Iso },
+                      sum: { readQueries: 50, writeQueries: 10, rowsRead: 5000, rowsWritten: 20 },
+                      quantiles: { queryBatchTimeMsP90: 12.4 },
+                      avg: { sampleInterval: 1 },
+                    },
+                  ],
+                  durableObjectsInvocationsAdaptiveGroups: [],
+                  aiInferenceAdaptiveGroups: [
+                    {
+                      dimensions: { modelId: '@cf/meta/llama-3', datetimeMinute: t0Iso },
+                      sum: { requests: 15, errors: 1, neurons: 1200 },
+                      avg: { sampleInterval: 1 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (body.query?.includes('DatapupFastZonesPoll')) {
+        return mockJson({
+          data: {
+            viewer: {
+              zones: [
+                {
+                  zoneTag: 'zone-edge',
+                  httpRequestsAdaptiveGroups: [
+                    { dimensions: { datetimeMinute: t0Iso, edgeResponseStatus: 200, cacheStatus: 'hit' }, count: 90, avg: { sampleInterval: 10 } },
+                    { dimensions: { datetimeMinute: t0Iso, edgeResponseStatus: 404, cacheStatus: 'miss' }, count: 10, avg: { sampleInterval: 10 } },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (body.query?.includes('DatapupSlowPoll')) {
+        return mockJson({
+          data: {
+            viewer: {
+              accounts: [
+                {
+                  d1StorageAdaptiveGroups: [
+                    { dimensions: { databaseId: 'db-1', date: '2026-12-16' }, max: { databaseSizeBytes: 9_200_000_000 } },
+                  ],
+                  d1QueriesAdaptiveGroups: [
+                    {
+                      dimensions: { databaseId: 'db-1', query: 'SELECT * FROM events WHERE unindexed = ?' },
+                      count: 42,
+                      sum: { rowsRead: 84000, rowsWritten: 0 },
+                      avg: { durationMs: 35.5 },
+                      max: { durationMs: 120.2 },
+                    },
+                  ],
+                  r2OperationsAdaptiveGroups: [
+                    { dimensions: { bucketName: 'edge-bucket', actionType: 'PutObject', datetimeFifteenMinutes: t0Iso }, sum: { requests: 25 } },
+                    { dimensions: { bucketName: 'edge-bucket', actionType: 'GetObject', datetimeFifteenMinutes: t0Iso }, sum: { requests: 400 } },
+                  ],
+                  r2StorageAdaptiveGroups: [
+                    { dimensions: { bucketName: 'edge-bucket', datetimeFifteenMinutes: t0Iso }, max: { payloadSize: 2_000_000_000, objectCount: 1500 } },
+                  ],
+                  r2BandwidthUsageAdaptiveGroups: [
+                    { dimensions: { bucketName: 'edge-bucket', datetimeFifteenMinutes: t0Iso }, sum: { ingressBytes: 50_000_000, egressBytes: 200_000_000 } },
+                  ],
+                  durableObjectsStorageGroups: [],
+                },
+              ],
+            },
+          },
+        });
+      }
+      return mockJson({ errors: [{ message: 'unexpected query' }] }, 400);
+    };
+
+    // Run Fast Poll twice -> idempotent upsert must not double-count
+    const fast1 = await runFastPoll(env.DB, env, account, { fetchFn: graphqlFetch, nowSec });
+    const fast2 = await runFastPoll(env.DB, env, account, { fetchFn: graphqlFetch, nowSec });
+    expect(fast1.status).toBe('ok');
+    expect(fast2.status).toBe('ok');
+
+    const slow = await runSlowPoll(env.DB, env, account, { fetchFn: graphqlFetch, nowSec });
+    expect(slow.status).toBe('ok');
+    expect(slow.slow_queries_written).toBe(1);
+
+    // Build dynamic dashboard and verify ABR scaling + conditional rows + sparse windows
+    const dash = await buildApplicationDashboard(env.DB, orgId, appId, '1h', nowSec);
+    expect(dash).not.toBeNull();
+    // ABR 10x applied: 100 * 10 = 1000 requests, 5 * 10 = 50 errors (5% error rate)
+    expect(dash!.summary.total_requests).toBe(1000);
+    expect(dash!.summary.total_errors).toBe(50);
+    expect(dash!.summary.error_rate_pct).toBe(5);
+    // Quantiles NOT scaled by ABR
+    expect(dash!.summary.p99_cpu_ms).toBe(18.5);
+    // Conditional panels: D1, R2, AI visible; DO hidden (no DO bound/metrics)
+    expect(dash!.panels.d1.visible).toBe(true);
+    expect(dash!.panels.d1.top_slow_queries).toHaveLength(1);
+    expect(dash!.panels.r2.visible).toBe(true);
+    expect(dash!.panels.durable_objects.visible).toBe(false);
+    expect(dash!.panels.workers_ai.visible).toBe(true);
+    expect(dash!.panels.workers_ai.neuron_burn.total_neurons).toBe(1200);
+    // Sparse window resolution: unpolled early bucket is null, polled zero-traffic bucket is 0
+    expect(dash!.panels.core.traffic_and_errors.requests[0]).toBeNull();
+    const lastIdx = dash!.panels.core.traffic_and_errors.requests.length - 1;
+    expect(dash!.panels.core.traffic_and_errors.requests[lastIdx]).toBe(0);
+
+    // Seed default rules + add webhook + insert 5 consecutive high-error minutes to trigger worker_error_spike
+    const { ensureDefaultAlertRules } = await import('../src/services/discovery');
+    await ensureDefaultAlertRules(env.DB, orgId, account.id);
+
+    const webhookEnc = await encryptSecret('wh-secret', env.TOKEN_ENCRYPTION_KEY);
+    await env.DB.prepare(
+      `INSERT INTO webhooks (id, organization_id, name, url, format, secret_encrypted, secret_iv, min_severity, is_enabled, created_at, updated_at)
+       VALUES (?, ?, 'Ops Hook', 'https://hooks.example.com/ops', 'generic', ?, ?, 'medium', 1, ?, ?)`
+    )
+      .bind(crypto.randomUUID(), orgId, webhookEnc.ciphertext, webhookEnc.iv, nowIsoStr, nowIsoStr)
+      .run();
+
+    const spikePoints = [];
+    for (let i = 4; i >= 0; i--) {
+      const ts = nowSec - i * 60;
+      spikePoints.push(
+        {
+          organization_id: orgId,
+          cf_account_record_id: account.id,
+          account_id: CF_ACCOUNT_ID,
+          app_id: appId,
+          resource_type: 'worker' as const,
+          resource_id: 'edge-api',
+          metric_name: 'requests',
+          bucket_ts: ts,
+          metric_value: 200,
+          tags_json: null,
+        },
+        {
+          organization_id: orgId,
+          cf_account_record_id: account.id,
+          account_id: CF_ACCOUNT_ID,
+          app_id: appId,
+          resource_type: 'worker' as const,
+          resource_id: 'edge-api',
+          metric_name: 'errors',
+          bucket_ts: ts,
+          metric_value: 20, // 10% error rate > 2.0%
+          tags_json: null,
+        }
+      );
+    }
+    await upsertMetricPoints(env.DB, spikePoints);
+
+    const sentWebhooks: Array<{ url: string; sig: string | null; body: Record<string, unknown> }> = [];
+    const webhookFetch: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      sentWebhooks.push({
+        url: String(input),
+        sig: headers.get('X-Datapup-Signature'),
+        body: JSON.parse(String(init?.body || '{}')),
+      });
+      return new Response('ok', { status: 200 });
+    };
+
+    const eval1 = await evaluateAccountAlerts(env.DB, env, orgId, account.id, {
+      nowSec,
+      fetchFn: webhookFetch,
+    });
+    // Should open worker_error_spike (5m consecutive > 2%) AND d1_storage_warning (9.2GB / 10GB = 92% > 85%)
+    expect(eval1.alerts_opened).toBeGreaterThanOrEqual(2);
+    expect(eval1.webhooks_sent).toBeGreaterThanOrEqual(2);
+    expect(sentWebhooks[0].sig).toMatch(/^sha256=[0-9a-f]{64}$/);
+
+    // Recover worker error rate to 0% -> alert auto-resolves
+    await upsertMetricPoints(env.DB, [
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'worker',
+        resource_id: 'edge-api',
+        metric_name: 'errors',
+        bucket_ts: nowSec,
+        metric_value: 0,
+        tags_json: null,
+      },
+    ]);
+
+    const eval2 = await evaluateAccountAlerts(env.DB, env, orgId, account.id, {
+      nowSec,
+      fetchFn: webhookFetch,
+    });
+    expect(eval2.alerts_resolved).toBeGreaterThanOrEqual(1);
+  });
+});
