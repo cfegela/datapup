@@ -323,6 +323,10 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
         `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
          VALUES (?, ?, ?, ?, 'zone', 'zone-edge', 'edge.example.com', 'high', 'active', ?, ?, ?)`
       ).bind(crypto.randomUUID(), orgId, account.id, appId, nowIsoStr, nowIsoStr, nowIsoStr),
+      env.DB.prepare(
+        `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'ai', 'ai:edge-api', 'Workers AI (AI)', 'high', 'active', ?, ?, ?)`
+      ).bind(crypto.randomUUID(), orgId, account.id, appId, nowIsoStr, nowIsoStr, nowIsoStr),
     ]);
 
     const t0Iso = new Date((nowSec - 60) * 1000).toISOString();
@@ -535,5 +539,72 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       fetchFn: webhookFetch,
     });
     expect(eval2.alerts_resolved).toBeGreaterThanOrEqual(1);
+  });
+
+  it('chunks zone GraphQL queries at 10 zones max and isolates per-dataset GraphQL errors', async () => {
+    const { orgId, account } = await setupOrgAndAccount();
+    const nowSec = Math.floor(Date.now() / 1000 / 60) * 60;
+    const nowIsoStr = new Date(nowSec * 1000).toISOString();
+    const appId = crypto.randomUUID();
+
+    const stmts = [
+      env.DB.prepare(
+        `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'multi-zone-app', 'multi-zone-app', 0, 'active', ?, ?, ?)`
+      ).bind(appId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr),
+      env.DB.prepare(
+        `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'durable_object', 'do-1', 'MyDO', 'high', 'active', ?, ?, ?)`
+      ).bind(crypto.randomUUID(), orgId, account.id, appId, nowIsoStr, nowIsoStr, nowIsoStr),
+    ];
+    for (let z = 0; z < 15; z++) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO discovered_resources (id, organization_id, cf_account_record_id, app_id, resource_type, resource_id, resource_name, match_confidence, status, last_seen_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'zone', ?, ?, 'low', 'active', ?, ?, ?)`
+        ).bind(crypto.randomUUID(), orgId, account.id, appId, `zone-${z}`, `z${z}.example.com`, nowIsoStr, nowIsoStr, nowIsoStr)
+      );
+    }
+    await env.DB.batch(stmts);
+
+    const zoneBatchSizes: number[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { query?: string; variables?: { zoneTags?: string[] } };
+      if (body.query?.includes('DatapupFastZonesPoll')) {
+        const tags = body.variables?.zoneTags || [];
+        zoneBatchSizes.push(tags.length);
+        return mockJson({ data: { viewer: { zones: tags.map((t) => ({ zoneTag: t, httpRequestsAdaptiveGroups: [] })) } } });
+      }
+      // Simulate durableObjectsPeriodicGroups failing while workersInvocationsAdaptive succeeds
+      if (body.query?.includes('durableObjectsPeriodicGroups')) {
+        return mockJson({ errors: [{ message: 'dataset unavailable on plan' }] }, 200);
+      }
+      if (body.query?.includes('workersInvocationsAdaptive')) {
+        return mockJson({
+          data: {
+            viewer: {
+              accounts: [
+                {
+                  workersInvocationsAdaptive: [
+                    {
+                      dimensions: { scriptName: 'multi-zone-app', datetimeMinute: nowIsoStr },
+                      sum: { requests: 42, errors: 0, subrequests: 3 },
+                      quantiles: { cpuTimeP50: 2, cpuTimeP99: 5, wallTimeP50: 10, wallTimeP99: 20 },
+                      avg: { sampleInterval: 1 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+      }
+      return mockJson({ data: { viewer: { accounts: [{}] } } });
+    };
+
+    const res = await runFastPoll(env.DB, env, account, { fetchFn: mockFetch, nowSec });
+    expect(zoneBatchSizes).toEqual([10, 5]);
+    expect(res.status).toBe('partial');
+    expect(res.points_written).toBeGreaterThan(0);
   });
 });

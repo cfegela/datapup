@@ -18,10 +18,9 @@ export const DEFAULT_SLOW_LIMITS: DatasetLimits = {
   maxDurationSec: 24 * 3600,
 };
 
-/**
- * Clamps a [startSec, endSec] query window to Cloudflare GraphQL Settings
- * (`notOlderThan` and `maxDuration`) so queries never violate schema guardrails.
- */
+/** Cloudflare GraphQL limits `zones(filter: { zoneTag_in: [...] })` to 10 zones per query. */
+export const MAX_ZONES_PER_GRAPHQL_QUERY = 10;
+
 export function clampWindowToLimits(
   startSec: number,
   endSec: number,
@@ -91,19 +90,17 @@ export const R2_CLASS_B_ACTIONS = new Set([
 export function classifyR2Action(actionType: string): 'class_a' | 'class_b' | 'free' {
   if (R2_CLASS_A_ACTIONS.has(actionType)) return 'class_a';
   if (R2_CLASS_B_ACTIONS.has(actionType)) return 'class_b';
-  // Deletes & AbortMultipartUpload are free operations in R2
   if (/delete|abort/i.test(actionType)) return 'free';
   return 'class_a';
 }
 
-/**
- * Consolidated single-payload Fast Poller GraphQL query (1-minute buckets):
- * Workers Invocations + D1 Analytics + Durable Objects Invocations + Workers AI.
- */
-export const FAST_ACCOUNT_POLL_QUERY = `
-query DatapupFastPoll($accountTag: string!, $start: Time!, $end: Time!) {
-  viewer {
-    accounts(filter: { accountTag: $accountTag }) {
+// ---------------------------------------------------------------------------
+// Fast Poller Dataset Fragments (composed dynamically so accounts only query
+// datasets for resources they actually have, and can isolate failures).
+// ---------------------------------------------------------------------------
+
+export const FAST_FRAGMENTS = {
+  workers: `
       workersInvocationsAdaptive(
         limit: 5000
         filter: { datetime_geq: $start, datetime_lt: $end }
@@ -120,13 +117,14 @@ query DatapupFastPoll($accountTag: string!, $start: Time!, $end: Time!) {
         quantiles {
           cpuTimeP50
           cpuTimeP99
-          durationP50
-          durationP99
+          wallTimeP50
+          wallTimeP99
         }
         avg {
           sampleInterval
         }
-      }
+      }`,
+  d1: `
       d1AnalyticsAdaptiveGroups(
         limit: 5000
         filter: { datetimeMinute_geq: $start, datetimeMinute_lt: $end }
@@ -144,10 +142,8 @@ query DatapupFastPoll($accountTag: string!, $start: Time!, $end: Time!) {
         quantiles {
           queryBatchTimeMsP90
         }
-        avg {
-          sampleInterval
-        }
-      }
+      }`,
+  doInvocations: `
       durableObjectsInvocationsAdaptiveGroups(
         limit: 5000
         filter: { datetimeMinute_geq: $start, datetimeMinute_lt: $end }
@@ -160,41 +156,58 @@ query DatapupFastPoll($accountTag: string!, $start: Time!, $end: Time!) {
           requests
           errors
         }
+      }`,
+  doMemory: `
+      durableObjectsPeriodicGroups(
+        limit: 5000
+        filter: { datetimeMinute_geq: $start, datetimeMinute_lt: $end }
+      ) {
+        dimensions {
+          namespaceId
+          datetimeMinute
+        }
         quantiles {
           memoryUsageBytesP50
           memoryUsageBytesP95
           memoryUsageBytesP99
           memoryUsageBytesP999
         }
-        avg {
-          sampleInterval
-        }
-      }
+      }`,
+  ai: `
       aiInferenceAdaptiveGroups(
         limit: 5000
-        filter: { datetimeMinute_geq: $start, datetimeMinute_lt: $end }
+        filter: { datetime_geq: $start, datetime_lt: $end }
       ) {
         dimensions {
           modelId
           datetimeMinute
         }
+        count
         sum {
-          requests
-          errors
-          neurons
+          totalNeurons
         }
-        avg {
-          sampleInterval
-        }
-      }
+      }`,
+} as const;
+
+export type FastDatasetKey = keyof typeof FAST_FRAGMENTS;
+
+export function buildFastAccountPollQuery(datasets: FastDatasetKey[]): string {
+  const body = datasets.map((k) => FAST_FRAGMENTS[k]).join('\n');
+  return `
+query DatapupFastPoll($accountTag: string!, $start: Time!, $end: Time!) {
+  viewer {
+    accounts(filter: { accountTag: $accountTag }) {
+${body}
     }
   }
 }
 `;
+}
 
 /**
- * Consolidated Zone HTTP Edge Telemetry query (status codes 2xx/3xx/4xx/5xx,
- * 404 tracking for Static Assets, and cache hits) across all zones for an account.
+ * Zone HTTP Edge Telemetry query (status codes 2xx/3xx/4xx/5xx, 404 tracking
+ * for Static Assets, and cache hits). Callers MUST chunk `$zoneTags` to at
+ * most `MAX_ZONES_PER_GRAPHQL_QUERY` (10) per request.
  */
 export const FAST_ZONES_POLL_QUERY = `
 query DatapupFastZonesPoll($zoneTags: [string!]!, $start: Time!, $end: Time!) {
@@ -220,14 +233,12 @@ query DatapupFastZonesPoll($zoneTags: [string!]!, $start: Time!, $end: Time!) {
 }
 `;
 
-/**
- * Consolidated single-payload Slow Poller GraphQL query (15-minute buckets):
- * D1 Storage + Top Slow D1 Queries + R2 Operations/Storage/Bandwidth + DO Storage.
- */
-export const SLOW_ACCOUNT_POLL_QUERY = `
-query DatapupSlowPoll($accountTag: string!, $start: Time!, $end: Time!, $startDate: Date!, $endDate: Date!) {
-  viewer {
-    accounts(filter: { accountTag: $accountTag }) {
+// ---------------------------------------------------------------------------
+// Slow Poller Dataset Fragments
+// ---------------------------------------------------------------------------
+
+export const SLOW_FRAGMENTS = {
+  d1Storage: `
       d1StorageAdaptiveGroups(
         limit: 1000
         filter: { date_geq: $startDate, date_leq: $endDate }
@@ -239,7 +250,8 @@ query DatapupSlowPoll($accountTag: string!, $start: Time!, $end: Time!, $startDa
         max {
           databaseSizeBytes
         }
-      }
+      }`,
+  d1Queries: `
       d1QueriesAdaptiveGroups(
         limit: 100
         orderBy: [sum_rowsRead_DESC]
@@ -255,12 +267,13 @@ query DatapupSlowPoll($accountTag: string!, $start: Time!, $end: Time!, $startDa
           rowsWritten
         }
         avg {
-          durationMs
+          queryBatchTimeMs
         }
         max {
-          durationMs
+          queryBatchTimeMs
         }
-      }
+      }`,
+  r2Ops: `
       r2OperationsAdaptiveGroups(
         limit: 5000
         filter: { datetimeFifteenMinutes_geq: $start, datetimeFifteenMinutes_lt: $end }
@@ -273,7 +286,8 @@ query DatapupSlowPoll($accountTag: string!, $start: Time!, $end: Time!, $startDa
         sum {
           requests
         }
-      }
+      }`,
+  r2Storage: `
       r2StorageAdaptiveGroups(
         limit: 1000
         filter: { datetimeFifteenMinutes_geq: $start, datetimeFifteenMinutes_lt: $end }
@@ -286,7 +300,8 @@ query DatapupSlowPoll($accountTag: string!, $start: Time!, $end: Time!, $startDa
           payloadSize
           objectCount
         }
-      }
+      }`,
+  r2Bandwidth: `
       r2BandwidthUsageAdaptiveGroups(
         limit: 1000
         filter: { datetimeFifteenMinutes_geq: $start, datetimeFifteenMinutes_lt: $end }
@@ -296,10 +311,11 @@ query DatapupSlowPoll($accountTag: string!, $start: Time!, $end: Time!, $startDa
           datetimeFifteenMinutes
         }
         sum {
-          ingressBytes
-          egressBytes
+          uploadBytes
+          downloadBytes
         }
-      }
+      }`,
+  doStorage: `
       durableObjectsStorageGroups(
         limit: 1000
         filter: { date_geq: $startDate, date_leq: $endDate }
@@ -311,8 +327,25 @@ query DatapupSlowPoll($accountTag: string!, $start: Time!, $end: Time!, $startDa
         max {
           storedBytes
         }
-      }
+      }`,
+} as const;
+
+export type SlowDatasetKey = keyof typeof SLOW_FRAGMENTS;
+
+export function buildSlowAccountPollQuery(datasets: SlowDatasetKey[]): string {
+  const needsTime = datasets.some((k) => k !== 'd1Storage' && k !== 'doStorage');
+  const needsDate = datasets.some((k) => k === 'd1Storage' || k === 'doStorage');
+  const varDecls = ['$accountTag: string!'];
+  if (needsTime) varDecls.push('$start: Time!', '$end: Time!');
+  if (needsDate) varDecls.push('$startDate: Date!', '$endDate: Date!');
+  const body = datasets.map((k) => SLOW_FRAGMENTS[k]).join('\n');
+  return `
+query DatapupSlowPoll(${varDecls.join(', ')}) {
+  viewer {
+    accounts(filter: { accountTag: $accountTag }) {
+${body}
     }
   }
 }
 `;
+}

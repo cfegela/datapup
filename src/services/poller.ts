@@ -7,13 +7,16 @@
 import { CloudflareClient } from '../cloudflare/client';
 import {
   applyAbrScaling,
+  buildFastAccountPollQuery,
+  buildSlowAccountPollQuery,
   clampWindowToLimits,
   classifyR2Action,
   DEFAULT_FAST_LIMITS,
   DEFAULT_SLOW_LIMITS,
-  FAST_ACCOUNT_POLL_QUERY,
   FAST_ZONES_POLL_QUERY,
-  SLOW_ACCOUNT_POLL_QUERY,
+  MAX_ZONES_PER_GRAPHQL_QUERY,
+  type FastDatasetKey,
+  type SlowDatasetKey,
 } from '../cloudflare/graphql';
 import { decryptSecret } from '../crypto/tokenCrypto';
 import { mapCloudflareAccountWithSecret } from '../db/mappers';
@@ -56,8 +59,12 @@ async function hashQuery(queryText: string): Promise<string> {
 
 interface TopologyLookup {
   appIdByScript: Map<string, string>;
-  appIdByResource: Map<string, string>; // `${resource_type}::${resource_id}` -> app_id
+  appIdByResource: Map<string, string>;
   zoneIds: string[];
+  hasD1: boolean;
+  hasR2: boolean;
+  hasDO: boolean;
+  hasAI: boolean;
   sharedAppId: string | null;
   aiAppIds: string[];
   nonSharedAppIds: string[];
@@ -97,6 +104,10 @@ async function loadTopologyLookup(
   const appIdByResource = new Map<string, string>();
   const zoneIds: string[] = [];
   const aiAppIds: string[] = [];
+  let hasD1 = false;
+  let hasR2 = false;
+  let hasDO = false;
+  let hasAI = false;
 
   for (const r of resourcesRes.results) {
     if (r.app_id) {
@@ -105,12 +116,25 @@ async function loadTopologyLookup(
         aiAppIds.push(r.app_id);
       }
     }
-    if (r.resource_type === 'zone') {
-      zoneIds.push(r.resource_id);
-    }
+    if (r.resource_type === 'zone') zoneIds.push(r.resource_id);
+    if (r.resource_type === 'd1') hasD1 = true;
+    if (r.resource_type === 'r2') hasR2 = true;
+    if (r.resource_type === 'durable_object') hasDO = true;
+    if (r.resource_type === 'ai') hasAI = true;
   }
 
-  return { appIdByScript, appIdByResource, zoneIds, sharedAppId, aiAppIds, nonSharedAppIds };
+  return {
+    appIdByScript,
+    appIdByResource,
+    zoneIds,
+    hasD1,
+    hasR2,
+    hasDO,
+    hasAI,
+    sharedAppId,
+    aiAppIds,
+    nonSharedAppIds,
+  };
 }
 
 export async function upsertMetricPoints(
@@ -119,7 +143,6 @@ export async function upsertMetricPoints(
 ): Promise<number> {
   if (points.length === 0) return 0;
 
-  // Deduplicate in-memory by PK so a single batch never conflicts with itself
   const deduped = new Map<string, NormalizedMetricPoint>();
   for (const p of points) {
     const key = `${p.cf_account_record_id}|${p.resource_id}|${p.metric_name}|${p.bucket_ts}`;
@@ -162,6 +185,132 @@ export async function upsertMetricPoints(
   }
 
   return uniquePoints.length;
+}
+
+interface FastAccountPayload {
+  workersInvocationsAdaptive?: Array<{
+    dimensions?: { scriptName?: string; datetimeMinute?: string };
+    sum?: { requests?: number; errors?: number; subrequests?: number };
+    quantiles?: {
+      cpuTimeP50?: number;
+      cpuTimeP99?: number;
+      durationP50?: number;
+      durationP99?: number;
+      wallTimeP50?: number;
+      wallTimeP99?: number;
+    };
+    avg?: { sampleInterval?: number };
+  }>;
+  d1AnalyticsAdaptiveGroups?: Array<{
+    dimensions?: { databaseId?: string; datetimeMinute?: string };
+    sum?: { readQueries?: number; writeQueries?: number; rowsRead?: number; rowsWritten?: number };
+    quantiles?: { queryBatchTimeMsP90?: number };
+    avg?: { sampleInterval?: number };
+  }>;
+  durableObjectsInvocationsAdaptiveGroups?: Array<{
+    dimensions?: { namespaceId?: string; datetimeMinute?: string };
+    sum?: { requests?: number; errors?: number };
+    avg?: { sampleInterval?: number };
+  }>;
+  durableObjectsPeriodicGroups?: Array<{
+    dimensions?: { namespaceId?: string; datetimeMinute?: string };
+    quantiles?: {
+      memoryUsageBytesP50?: number;
+      memoryUsageBytesP95?: number;
+      memoryUsageBytesP99?: number;
+      memoryUsageBytesP999?: number;
+    };
+  }>;
+  aiInferenceAdaptiveGroups?: Array<{
+    dimensions?: { modelId?: string; datetimeMinute?: string };
+    count?: number;
+    sum?: { requests?: number; errors?: number; neurons?: number; totalNeurons?: number };
+    avg?: { sampleInterval?: number };
+  }>;
+}
+
+interface SlowAccountPayload {
+  d1StorageAdaptiveGroups?: Array<{
+    dimensions?: { databaseId?: string; date?: string };
+    max?: { databaseSizeBytes?: number };
+  }>;
+  d1QueriesAdaptiveGroups?: Array<{
+    dimensions?: { databaseId?: string; query?: string };
+    count?: number;
+    sum?: { rowsRead?: number; rowsWritten?: number };
+    avg?: { durationMs?: number; queryBatchTimeMs?: number };
+    max?: { durationMs?: number; queryBatchTimeMs?: number };
+  }>;
+  r2OperationsAdaptiveGroups?: Array<{
+    dimensions?: { bucketName?: string; actionType?: string; datetimeFifteenMinutes?: string };
+    sum?: { requests?: number };
+  }>;
+  r2StorageAdaptiveGroups?: Array<{
+    dimensions?: { bucketName?: string; datetimeFifteenMinutes?: string };
+    max?: { payloadSize?: number; objectCount?: number };
+  }>;
+  r2BandwidthUsageAdaptiveGroups?: Array<{
+    dimensions?: { bucketName?: string; datetimeFifteenMinutes?: string };
+    sum?: { uploadBytes?: number; downloadBytes?: number; ingressBytes?: number; egressBytes?: number };
+  }>;
+  durableObjectsStorageGroups?: Array<{
+    dimensions?: { namespaceId?: string; date?: string };
+    max?: { storedBytes?: number };
+  }>;
+}
+
+/**
+ * Runs a consolidated multi-dataset GraphQL query first (single payload for
+ * rate-limit efficiency). If Cloudflare rejects any dataset (e.g., plan-gated
+ * or unavailable schema field), falls back to querying each dataset separately
+ * so healthy datasets still ingest cleanly.
+ */
+async function executeAccountDatasets<T extends object, K extends string>(
+  client: CloudflareClient,
+  datasets: K[],
+  buildQuery: (keys: K[]) => string,
+  buildVars: (keys: K[]) => Record<string, unknown>
+): Promise<{ data: T; errors: string[]; anySucceeded: boolean }> {
+  if (datasets.length === 0) {
+    return { data: {} as T, errors: [], anySucceeded: true };
+  }
+
+  const combined = await client.graphql<{ viewer?: { accounts?: T[] } }>(
+    buildQuery(datasets),
+    buildVars(datasets)
+  );
+  if (combined.ok && combined.data?.viewer?.accounts?.[0]) {
+    return { data: combined.data.viewer.accounts[0], errors: [], anySucceeded: true };
+  }
+  if (datasets.length === 1) {
+    return {
+      data: combined.data?.viewer?.accounts?.[0] ?? ({} as T),
+      errors: combined.errors ?? [],
+      anySucceeded: Boolean(combined.data?.viewer?.accounts?.[0]),
+    };
+  }
+
+  // Fallback: isolate each dataset so one unavailable dataset doesn't abort the others
+  const merged: Record<string, unknown> = {};
+  const errors: string[] = [];
+  let anySucceeded = false;
+
+  for (const key of datasets) {
+    const res = await client.graphql<{ viewer?: { accounts?: Array<Record<string, unknown>> } }>(
+      buildQuery([key]),
+      buildVars([key])
+    );
+    const acct = res.data?.viewer?.accounts?.[0];
+    if (acct) {
+      Object.assign(merged, acct);
+      anySucceeded = true;
+    }
+    if (res.errors?.length) {
+      errors.push(...res.errors.map((e) => `${key}: ${e}`));
+    }
+  }
+
+  return { data: merged as T, errors, anySucceeded };
 }
 
 export async function runFastPoll(
@@ -214,177 +363,136 @@ export async function runFastPoll(
     });
   };
 
-  // 1. Account-level fast GraphQL payload
-  const acctRes = await client.graphql<{
-    viewer?: {
-      accounts?: Array<{
-        workersInvocationsAdaptive?: Array<{
-          dimensions?: { scriptName?: string; datetimeMinute?: string };
-          sum?: { requests?: number; errors?: number; subrequests?: number };
-          quantiles?: {
-            cpuTimeP50?: number;
-            cpuTimeP99?: number;
-            durationP50?: number;
-            durationP99?: number;
-            wallTimeP50?: number;
-            wallTimeP99?: number;
-          };
-          avg?: { sampleInterval?: number };
-        }>;
-        d1AnalyticsAdaptiveGroups?: Array<{
-          dimensions?: { databaseId?: string; datetimeMinute?: string };
-          sum?: { readQueries?: number; writeQueries?: number; rowsRead?: number; rowsWritten?: number };
-          quantiles?: { queryBatchTimeMsP90?: number };
-          avg?: { sampleInterval?: number };
-        }>;
-        durableObjectsInvocationsAdaptiveGroups?: Array<{
-          dimensions?: { namespaceId?: string; datetimeMinute?: string };
-          sum?: { requests?: number; errors?: number };
-          quantiles?: {
-            memoryUsageBytesP50?: number;
-            memoryUsageBytesP95?: number;
-            memoryUsageBytesP99?: number;
-            memoryUsageBytesP999?: number;
-          };
-          avg?: { sampleInterval?: number };
-        }>;
-        aiInferenceAdaptiveGroups?: Array<{
-          dimensions?: { modelId?: string; datetimeMinute?: string };
-          sum?: { requests?: number; errors?: number; neurons?: number };
-          avg?: { sampleInterval?: number };
-        }>;
-      }>;
-    };
-  }>(FAST_ACCOUNT_POLL_QUERY, {
-    accountTag: account.cf_account_id,
-    start: window.startIso,
-    end: window.endIso,
-  });
+  // 1. Account-level fast GraphQL payload (only datasets relevant to discovered resources)
+  const fastDatasets: FastDatasetKey[] = ['workers'];
+  if (topo.hasD1) fastDatasets.push('d1');
+  if (topo.hasDO) fastDatasets.push('doInvocations', 'doMemory');
+  if (topo.hasAI) fastDatasets.push('ai');
 
-  if (acctRes.errors?.length) {
-    errors.push(...acctRes.errors);
+  const acctResult = await executeAccountDatasets<FastAccountPayload, FastDatasetKey>(
+    client,
+    fastDatasets,
+    buildFastAccountPollQuery,
+    () => ({
+      accountTag: account.cf_account_id,
+      start: window.startIso,
+      end: window.endIso,
+    })
+  );
+
+  if (acctResult.errors.length) {
+    errors.push(...acctResult.errors);
   }
 
-  const acctData = acctRes.data?.viewer?.accounts?.[0];
-  if (acctData) {
-    // Workers invocations
-    for (const row of acctData.workersInvocationsAdaptive || []) {
-      const scriptName = row.dimensions?.scriptName;
-      if (!scriptName) continue;
-      const appId = topo.appIdByScript.get(scriptName) || fallbackAppId;
-      const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
-      const si = row.avg?.sampleInterval;
+  const acctData = acctResult.data;
 
-      const requests = applyAbrScaling(Number(row.sum?.requests ?? 0), si);
-      const errCount = applyAbrScaling(Number(row.sum?.errors ?? 0), si);
-      const subrequests = applyAbrScaling(Number(row.sum?.subrequests ?? 0), si);
+  // Workers invocations
+  for (const row of acctData.workersInvocationsAdaptive || []) {
+    const scriptName = row.dimensions?.scriptName;
+    if (!scriptName) continue;
+    const appId = topo.appIdByScript.get(scriptName) || fallbackAppId;
+    const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
+    const si = row.avg?.sampleInterval;
 
-      pushPoint(appId, 'worker', scriptName, 'requests', ts, requests);
-      pushPoint(appId, 'worker', scriptName, 'errors', ts, errCount);
-      pushPoint(appId, 'worker', scriptName, 'subrequests', ts, subrequests);
+    const requests = applyAbrScaling(Number(row.sum?.requests ?? 0), si);
+    const errCount = applyAbrScaling(Number(row.sum?.errors ?? 0), si);
+    const subrequests = applyAbrScaling(Number(row.sum?.subrequests ?? 0), si);
 
-      if (row.quantiles?.cpuTimeP50 !== undefined) {
-        pushPoint(appId, 'worker', scriptName, 'cpu_time_p50', ts, Number(row.quantiles.cpuTimeP50));
-      }
-      if (row.quantiles?.cpuTimeP99 !== undefined) {
-        pushPoint(appId, 'worker', scriptName, 'cpu_time_p99', ts, Number(row.quantiles.cpuTimeP99));
-      }
-      const wallP50 = row.quantiles?.wallTimeP50 ?? row.quantiles?.durationP50;
-      const wallP99 = row.quantiles?.wallTimeP99 ?? row.quantiles?.durationP99;
-      if (wallP50 !== undefined) {
-        pushPoint(appId, 'worker', scriptName, 'wall_time_p50', ts, Number(wallP50));
-      }
-      if (wallP99 !== undefined) {
-        pushPoint(appId, 'worker', scriptName, 'wall_time_p99', ts, Number(wallP99));
-      }
+    pushPoint(appId, 'worker', scriptName, 'requests', ts, requests);
+    pushPoint(appId, 'worker', scriptName, 'errors', ts, errCount);
+    pushPoint(appId, 'worker', scriptName, 'subrequests', ts, subrequests);
+
+    if (row.quantiles?.cpuTimeP50 !== undefined) {
+      pushPoint(appId, 'worker', scriptName, 'cpu_time_p50', ts, Number(row.quantiles.cpuTimeP50));
     }
-
-    // D1 analytics
-    for (const row of acctData.d1AnalyticsAdaptiveGroups || []) {
-      const dbId = row.dimensions?.databaseId;
-      if (!dbId) continue;
-      const appId = topo.appIdByResource.get(`d1::${dbId}`) || fallbackAppId;
-      const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
-      const si = row.avg?.sampleInterval;
-
-      pushPoint(appId, 'd1', dbId, 'read_queries', ts, applyAbrScaling(Number(row.sum?.readQueries ?? 0), si));
-      pushPoint(appId, 'd1', dbId, 'write_queries', ts, applyAbrScaling(Number(row.sum?.writeQueries ?? 0), si));
-      pushPoint(appId, 'd1', dbId, 'rows_read', ts, applyAbrScaling(Number(row.sum?.rowsRead ?? 0), si));
-      pushPoint(appId, 'd1', dbId, 'rows_written', ts, applyAbrScaling(Number(row.sum?.rowsWritten ?? 0), si));
-      if (row.quantiles?.queryBatchTimeMsP90 !== undefined) {
-        pushPoint(appId, 'd1', dbId, 'query_batch_p90_ms', ts, Number(row.quantiles.queryBatchTimeMsP90));
-      }
+    if (row.quantiles?.cpuTimeP99 !== undefined) {
+      pushPoint(appId, 'worker', scriptName, 'cpu_time_p99', ts, Number(row.quantiles.cpuTimeP99));
     }
-
-    // Durable Objects invocations & memory
-    for (const row of acctData.durableObjectsInvocationsAdaptiveGroups || []) {
-      const nsId = row.dimensions?.namespaceId;
-      if (!nsId) continue;
-      const appId = topo.appIdByResource.get(`durable_object::${nsId}`) || fallbackAppId;
-      const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
-      const si = row.avg?.sampleInterval;
-
-      pushPoint(appId, 'durable_object', nsId, 'requests', ts, applyAbrScaling(Number(row.sum?.requests ?? 0), si));
-      pushPoint(appId, 'durable_object', nsId, 'errors', ts, applyAbrScaling(Number(row.sum?.errors ?? 0), si));
-      if (row.quantiles?.memoryUsageBytesP50 !== undefined) {
-        pushPoint(appId, 'durable_object', nsId, 'memory_p50_bytes', ts, Number(row.quantiles.memoryUsageBytesP50));
-      }
-      if (row.quantiles?.memoryUsageBytesP95 !== undefined) {
-        pushPoint(appId, 'durable_object', nsId, 'memory_p95_bytes', ts, Number(row.quantiles.memoryUsageBytesP95));
-      }
-      if (row.quantiles?.memoryUsageBytesP99 !== undefined) {
-        pushPoint(appId, 'durable_object', nsId, 'memory_p99_bytes', ts, Number(row.quantiles.memoryUsageBytesP99));
-      }
-      if (row.quantiles?.memoryUsageBytesP999 !== undefined) {
-        pushPoint(appId, 'durable_object', nsId, 'memory_p999_bytes', ts, Number(row.quantiles.memoryUsageBytesP999));
-      }
+    const wallP50 = row.quantiles?.wallTimeP50 ?? row.quantiles?.durationP50;
+    const wallP99 = row.quantiles?.wallTimeP99 ?? row.quantiles?.durationP99;
+    if (wallP50 !== undefined) {
+      pushPoint(appId, 'worker', scriptName, 'wall_time_p50', ts, Number(wallP50));
     }
-
-    // Workers AI inference (assign to single AI-bound app, single active app, else shared bucket)
-    const aiTargetApp =
-      topo.aiAppIds.length === 1
-        ? topo.aiAppIds[0]
-        : topo.nonSharedAppIds.length === 1
-          ? topo.nonSharedAppIds[0]
-          : fallbackAppId;
-    for (const row of acctData.aiInferenceAdaptiveGroups || []) {
-      const modelId = row.dimensions?.modelId || 'unknown-model';
-      const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
-      const si = row.avg?.sampleInterval;
-      const resId = `ai:${modelId}`;
-
-      pushPoint(
-        aiTargetApp,
-        'ai',
-        resId,
-        'ai_requests',
-        ts,
-        applyAbrScaling(Number(row.sum?.requests ?? 0), si),
-        { model: modelId }
-      );
-      pushPoint(
-        aiTargetApp,
-        'ai',
-        resId,
-        'ai_errors',
-        ts,
-        applyAbrScaling(Number(row.sum?.errors ?? 0), si),
-        { model: modelId }
-      );
-      pushPoint(
-        aiTargetApp,
-        'ai',
-        resId,
-        'neurons',
-        ts,
-        applyAbrScaling(Number(row.sum?.neurons ?? 0), si),
-        { model: modelId }
-      );
+    if (wallP99 !== undefined) {
+      pushPoint(appId, 'worker', scriptName, 'wall_time_p99', ts, Number(wallP99));
     }
   }
 
-  // 2. Zone-level HTTP edge metrics (2xx/3xx/4xx/5xx, 404 tracking, cache hits)
-  if (topo.zoneIds.length > 0) {
+  // D1 analytics
+  for (const row of acctData.d1AnalyticsAdaptiveGroups || []) {
+    const dbId = row.dimensions?.databaseId;
+    if (!dbId) continue;
+    const appId = topo.appIdByResource.get(`d1::${dbId}`) || fallbackAppId;
+    const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
+    const si = row.avg?.sampleInterval;
+
+    pushPoint(appId, 'd1', dbId, 'read_queries', ts, applyAbrScaling(Number(row.sum?.readQueries ?? 0), si));
+    pushPoint(appId, 'd1', dbId, 'write_queries', ts, applyAbrScaling(Number(row.sum?.writeQueries ?? 0), si));
+    pushPoint(appId, 'd1', dbId, 'rows_read', ts, applyAbrScaling(Number(row.sum?.rowsRead ?? 0), si));
+    pushPoint(appId, 'd1', dbId, 'rows_written', ts, applyAbrScaling(Number(row.sum?.rowsWritten ?? 0), si));
+    if (row.quantiles?.queryBatchTimeMsP90 !== undefined) {
+      pushPoint(appId, 'd1', dbId, 'query_batch_p90_ms', ts, Number(row.quantiles.queryBatchTimeMsP90));
+    }
+  }
+
+  // Durable Objects invocations
+  for (const row of acctData.durableObjectsInvocationsAdaptiveGroups || []) {
+    const nsId = row.dimensions?.namespaceId;
+    if (!nsId) continue;
+    const appId = topo.appIdByResource.get(`durable_object::${nsId}`) || fallbackAppId;
+    const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
+    const si = row.avg?.sampleInterval;
+
+    pushPoint(appId, 'durable_object', nsId, 'requests', ts, applyAbrScaling(Number(row.sum?.requests ?? 0), si));
+    pushPoint(appId, 'durable_object', nsId, 'errors', ts, applyAbrScaling(Number(row.sum?.errors ?? 0), si));
+  }
+
+  // Durable Objects isolate memory quantiles (from durableObjectsPeriodicGroups)
+  for (const row of acctData.durableObjectsPeriodicGroups || []) {
+    const nsId = row.dimensions?.namespaceId;
+    if (!nsId) continue;
+    const appId = topo.appIdByResource.get(`durable_object::${nsId}`) || fallbackAppId;
+    const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
+
+    if (row.quantiles?.memoryUsageBytesP50 !== undefined) {
+      pushPoint(appId, 'durable_object', nsId, 'memory_p50_bytes', ts, Number(row.quantiles.memoryUsageBytesP50));
+    }
+    if (row.quantiles?.memoryUsageBytesP95 !== undefined) {
+      pushPoint(appId, 'durable_object', nsId, 'memory_p95_bytes', ts, Number(row.quantiles.memoryUsageBytesP95));
+    }
+    if (row.quantiles?.memoryUsageBytesP99 !== undefined) {
+      pushPoint(appId, 'durable_object', nsId, 'memory_p99_bytes', ts, Number(row.quantiles.memoryUsageBytesP99));
+    }
+    if (row.quantiles?.memoryUsageBytesP999 !== undefined) {
+      pushPoint(appId, 'durable_object', nsId, 'memory_p999_bytes', ts, Number(row.quantiles.memoryUsageBytesP999));
+    }
+  }
+
+  // Workers AI inference
+  const aiTargetApp =
+    topo.aiAppIds.length === 1
+      ? topo.aiAppIds[0]
+      : topo.nonSharedAppIds.length === 1
+        ? topo.nonSharedAppIds[0]
+        : fallbackAppId;
+  for (const row of acctData.aiInferenceAdaptiveGroups || []) {
+    const modelId = row.dimensions?.modelId || 'unknown-model';
+    const ts = toBucketTs(row.dimensions?.datetimeMinute, 60, bucketTs);
+    const si = row.avg?.sampleInterval;
+    const resId = `ai:${modelId}`;
+
+    const reqCount = row.count ?? row.sum?.requests ?? 0;
+    const errCount = row.sum?.errors ?? 0;
+    const neurons = row.sum?.totalNeurons ?? row.sum?.neurons ?? 0;
+
+    pushPoint(aiTargetApp, 'ai', resId, 'ai_requests', ts, applyAbrScaling(Number(reqCount), si), { model: modelId });
+    pushPoint(aiTargetApp, 'ai', resId, 'ai_errors', ts, applyAbrScaling(Number(errCount), si), { model: modelId });
+    pushPoint(aiTargetApp, 'ai', resId, 'neurons', ts, applyAbrScaling(Number(neurons), si), { model: modelId });
+  }
+
+  // 2. Zone-level HTTP edge metrics — chunked at <= 10 zones per GraphQL request
+  for (let i = 0; i < topo.zoneIds.length; i += MAX_ZONES_PER_GRAPHQL_QUERY) {
+    const chunk = topo.zoneIds.slice(i, i + MAX_ZONES_PER_GRAPHQL_QUERY);
     const zoneRes = await client.graphql<{
       viewer?: {
         zones?: Array<{
@@ -401,7 +509,7 @@ export async function runFastPoll(
         }>;
       };
     }>(FAST_ZONES_POLL_QUERY, {
-      zoneTags: topo.zoneIds,
+      zoneTags: chunk,
       start: window.startIso,
       end: window.endIso,
     });
@@ -415,7 +523,6 @@ export async function runFastPoll(
       if (!zoneId) continue;
       const appId = topo.appIdByResource.get(`zone::${zoneId}`) || fallbackAppId;
 
-      // Aggregate per minute bucket: status classes, explicit 404s, total, and cache hits
       const byMinute = new Map<
         number,
         {
@@ -468,7 +575,7 @@ export async function runFastPoll(
   const written = await upsertMetricPoints(db, points);
   const finishedAt = nowIso();
   const status: 'ok' | 'partial' | 'error' =
-    errors.length === 0 ? 'ok' : acctData ? 'partial' : 'error';
+    errors.length === 0 ? 'ok' : acctResult.anySucceeded ? 'partial' : 'error';
 
   await db.batch([
     db
@@ -556,174 +663,159 @@ export async function runSlowPoll(
     });
   };
 
-  const res = await client.graphql<{
-    viewer?: {
-      accounts?: Array<{
-        d1StorageAdaptiveGroups?: Array<{
-          dimensions?: { databaseId?: string; date?: string };
-          max?: { databaseSizeBytes?: number };
-        }>;
-        d1QueriesAdaptiveGroups?: Array<{
-          dimensions?: { databaseId?: string; query?: string };
-          count?: number;
-          sum?: { rowsRead?: number; rowsWritten?: number };
-          avg?: { durationMs?: number };
-          max?: { durationMs?: number };
-        }>;
-        r2OperationsAdaptiveGroups?: Array<{
-          dimensions?: { bucketName?: string; actionType?: string; datetimeFifteenMinutes?: string };
-          sum?: { requests?: number };
-        }>;
-        r2StorageAdaptiveGroups?: Array<{
-          dimensions?: { bucketName?: string; datetimeFifteenMinutes?: string };
-          max?: { payloadSize?: number; objectCount?: number };
-        }>;
-        r2BandwidthUsageAdaptiveGroups?: Array<{
-          dimensions?: { bucketName?: string; datetimeFifteenMinutes?: string };
-          sum?: { ingressBytes?: number; egressBytes?: number };
-        }>;
-        durableObjectsStorageGroups?: Array<{
-          dimensions?: { namespaceId?: string; date?: string };
-          max?: { storedBytes?: number };
-        }>;
-      }>;
-    };
-  }>(SLOW_ACCOUNT_POLL_QUERY, {
-    accountTag: account.cf_account_id,
-    start: window.startIso,
-    end: window.endIso,
-    startDate,
-    endDate,
-  });
+  const slowDatasets: SlowDatasetKey[] = [];
+  if (topo.hasD1) slowDatasets.push('d1Storage', 'd1Queries');
+  if (topo.hasR2) slowDatasets.push('r2Ops', 'r2Storage', 'r2Bandwidth');
+  if (topo.hasDO) slowDatasets.push('doStorage');
 
-  if (res.errors?.length) {
-    errors.push(...res.errors);
+  const slowResult = await executeAccountDatasets<SlowAccountPayload, SlowDatasetKey>(
+    client,
+    slowDatasets,
+    buildSlowAccountPollQuery,
+    (keys) => {
+      const vars: Record<string, unknown> = { accountTag: account.cf_account_id };
+      if (keys.some((k) => k !== 'd1Storage' && k !== 'doStorage')) {
+        vars.start = window.startIso;
+        vars.end = window.endIso;
+      }
+      if (keys.some((k) => k === 'd1Storage' || k === 'doStorage')) {
+        vars.startDate = startDate;
+        vars.endDate = endDate;
+      }
+      return vars;
+    }
+  );
+
+  if (slowResult.errors.length) {
+    errors.push(...slowResult.errors);
   }
 
   let slowQueriesWritten = 0;
-  const acctData = res.data?.viewer?.accounts?.[0];
+  const acctData = slowResult.data;
 
-  if (acctData) {
-    // D1 storage footprint
-    for (const row of acctData.d1StorageAdaptiveGroups || []) {
-      const dbId = row.dimensions?.databaseId;
-      if (!dbId || row.max?.databaseSizeBytes === undefined) continue;
-      const appId = topo.appIdByResource.get(`d1::${dbId}`) || fallbackAppId;
-      pushPoint(appId, 'd1', dbId, 'database_size_bytes', bucketTs, Number(row.max.databaseSizeBytes));
-    }
+  // D1 storage footprint
+  for (const row of acctData.d1StorageAdaptiveGroups || []) {
+    const dbId = row.dimensions?.databaseId;
+    if (!dbId || row.max?.databaseSizeBytes === undefined) continue;
+    const appId = topo.appIdByResource.get(`d1::${dbId}`) || fallbackAppId;
+    pushPoint(appId, 'd1', dbId, 'database_size_bytes', bucketTs, Number(row.max.databaseSizeBytes));
+  }
 
-    // D1 top slow queries
-    const slowQueryStmts: D1PreparedStatement[] = [];
-    for (const row of acctData.d1QueriesAdaptiveGroups || []) {
-      const dbId = row.dimensions?.databaseId;
-      const queryText = row.dimensions?.query;
-      if (!dbId || !queryText) continue;
-      const appId = topo.appIdByResource.get(`d1::${dbId}`) || fallbackAppId;
-      const queryHash = await hashQuery(queryText);
-      slowQueryStmts.push(
-        db
-          .prepare(
-            `INSERT INTO d1_slow_queries (
-               id, organization_id, cf_account_record_id, app_id, database_id,
-               query_hash, query_text, execution_count, rows_read, rows_written,
-               avg_duration_ms, max_duration_ms, bucket_ts, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(cf_account_record_id, database_id, query_hash, bucket_ts)
-             DO UPDATE SET
-               execution_count = excluded.execution_count,
-               rows_read = excluded.rows_read,
-               rows_written = excluded.rows_written,
-               avg_duration_ms = excluded.avg_duration_ms,
-               max_duration_ms = excluded.max_duration_ms,
-               updated_at = excluded.updated_at`
-          )
-          .bind(
-            crypto.randomUUID(),
-            account.organization_id,
-            account.id,
-            appId,
-            dbId,
-            queryHash,
-            queryText.slice(0, 2000),
-            Number(row.count ?? 0),
-            Number(row.sum?.rowsRead ?? 0),
-            Number(row.sum?.rowsWritten ?? 0),
-            Number(row.avg?.durationMs ?? 0),
-            Number(row.max?.durationMs ?? 0),
-            bucketTs,
-            nowIso()
-          )
-      );
-    }
-    for (let i = 0; i < slowQueryStmts.length; i += 50) {
-      await db.batch(slowQueryStmts.slice(i, i + 50));
-    }
-    slowQueriesWritten = slowQueryStmts.length;
+  // D1 top slow queries
+  const slowQueryStmts: D1PreparedStatement[] = [];
+  for (const row of acctData.d1QueriesAdaptiveGroups || []) {
+    const dbId = row.dimensions?.databaseId;
+    const queryText = row.dimensions?.query;
+    if (!dbId || !queryText) continue;
+    const appId = topo.appIdByResource.get(`d1::${dbId}`) || fallbackAppId;
+    const queryHash = await hashQuery(queryText);
+    const avgMs = row.avg?.queryBatchTimeMs ?? row.avg?.durationMs ?? 0;
+    const maxMs = row.max?.queryBatchTimeMs ?? row.max?.durationMs ?? 0;
+    slowQueryStmts.push(
+      db
+        .prepare(
+          `INSERT INTO d1_slow_queries (
+             id, organization_id, cf_account_record_id, app_id, database_id,
+             query_hash, query_text, execution_count, rows_read, rows_written,
+             avg_duration_ms, max_duration_ms, bucket_ts, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(cf_account_record_id, database_id, query_hash, bucket_ts)
+           DO UPDATE SET
+             execution_count = excluded.execution_count,
+             rows_read = excluded.rows_read,
+             rows_written = excluded.rows_written,
+             avg_duration_ms = excluded.avg_duration_ms,
+             max_duration_ms = excluded.max_duration_ms,
+             updated_at = excluded.updated_at`
+        )
+        .bind(
+          crypto.randomUUID(),
+          account.organization_id,
+          account.id,
+          appId,
+          dbId,
+          queryHash,
+          queryText.slice(0, 2000),
+          Number(row.count ?? 0),
+          Number(row.sum?.rowsRead ?? 0),
+          Number(row.sum?.rowsWritten ?? 0),
+          Number(avgMs),
+          Number(maxMs),
+          bucketTs,
+          nowIso()
+        )
+    );
+  }
+  for (let i = 0; i < slowQueryStmts.length; i += 50) {
+    await db.batch(slowQueryStmts.slice(i, i + 50));
+  }
+  slowQueriesWritten = slowQueryStmts.length;
 
-    // R2 operations (Class A vs Class B aggregation per bucket + 15m window)
-    const r2Ops = new Map<string, { appId: string; bucket: string; ts: number; classA: number; classB: number }>();
-    for (const row of acctData.r2OperationsAdaptiveGroups || []) {
-      const bucket = row.dimensions?.bucketName;
-      if (!bucket) continue;
-      const ts = toBucketTs(row.dimensions?.datetimeFifteenMinutes, 900, bucketTs);
-      const appId = topo.appIdByResource.get(`r2::${bucket}`) || fallbackAppId;
-      const key = `${bucket}|${ts}`;
-      let agg = r2Ops.get(key);
-      if (!agg) {
-        agg = { appId, bucket, ts, classA: 0, classB: 0 };
-        r2Ops.set(key, agg);
-      }
-      const cls = classifyR2Action(row.dimensions?.actionType || '');
-      const count = Number(row.sum?.requests ?? 0);
-      if (cls === 'class_a') agg.classA += count;
-      else if (cls === 'class_b') agg.classB += count;
+  // R2 operations (Class A vs Class B)
+  const r2Ops = new Map<string, { appId: string; bucket: string; ts: number; classA: number; classB: number }>();
+  for (const row of acctData.r2OperationsAdaptiveGroups || []) {
+    const bucket = row.dimensions?.bucketName;
+    if (!bucket) continue;
+    const ts = toBucketTs(row.dimensions?.datetimeFifteenMinutes, 900, bucketTs);
+    const appId = topo.appIdByResource.get(`r2::${bucket}`) || fallbackAppId;
+    const key = `${bucket}|${ts}`;
+    let agg = r2Ops.get(key);
+    if (!agg) {
+      agg = { appId, bucket, ts, classA: 0, classB: 0 };
+      r2Ops.set(key, agg);
     }
-    for (const agg of r2Ops.values()) {
-      pushPoint(agg.appId, 'r2', agg.bucket, 'r2_class_a_ops', agg.ts, agg.classA);
-      pushPoint(agg.appId, 'r2', agg.bucket, 'r2_class_b_ops', agg.ts, agg.classB);
-    }
+    const cls = classifyR2Action(row.dimensions?.actionType || '');
+    const count = Number(row.sum?.requests ?? 0);
+    if (cls === 'class_a') agg.classA += count;
+    else if (cls === 'class_b') agg.classB += count;
+  }
+  for (const agg of r2Ops.values()) {
+    pushPoint(agg.appId, 'r2', agg.bucket, 'r2_class_a_ops', agg.ts, agg.classA);
+    pushPoint(agg.appId, 'r2', agg.bucket, 'r2_class_b_ops', agg.ts, agg.classB);
+  }
 
-    // R2 storage footprint
-    for (const row of acctData.r2StorageAdaptiveGroups || []) {
-      const bucket = row.dimensions?.bucketName;
-      if (!bucket) continue;
-      const ts = toBucketTs(row.dimensions?.datetimeFifteenMinutes, 900, bucketTs);
-      const appId = topo.appIdByResource.get(`r2::${bucket}`) || fallbackAppId;
-      if (row.max?.payloadSize !== undefined) {
-        pushPoint(appId, 'r2', bucket, 'r2_payload_bytes', ts, Number(row.max.payloadSize));
-      }
-      if (row.max?.objectCount !== undefined) {
-        pushPoint(appId, 'r2', bucket, 'r2_object_count', ts, Number(row.max.objectCount));
-      }
+  // R2 storage footprint
+  for (const row of acctData.r2StorageAdaptiveGroups || []) {
+    const bucket = row.dimensions?.bucketName;
+    if (!bucket) continue;
+    const ts = toBucketTs(row.dimensions?.datetimeFifteenMinutes, 900, bucketTs);
+    const appId = topo.appIdByResource.get(`r2::${bucket}`) || fallbackAppId;
+    if (row.max?.payloadSize !== undefined) {
+      pushPoint(appId, 'r2', bucket, 'r2_payload_bytes', ts, Number(row.max.payloadSize));
     }
+    if (row.max?.objectCount !== undefined) {
+      pushPoint(appId, 'r2', bucket, 'r2_object_count', ts, Number(row.max.objectCount));
+    }
+  }
 
-    // R2 bandwidth (>= 100 KiB)
-    for (const row of acctData.r2BandwidthUsageAdaptiveGroups || []) {
-      const bucket = row.dimensions?.bucketName;
-      if (!bucket) continue;
-      const ts = toBucketTs(row.dimensions?.datetimeFifteenMinutes, 900, bucketTs);
-      const appId = topo.appIdByResource.get(`r2::${bucket}`) || fallbackAppId;
-      if (row.sum?.ingressBytes !== undefined) {
-        pushPoint(appId, 'r2', bucket, 'r2_ingress_bytes', ts, Number(row.sum.ingressBytes));
-      }
-      if (row.sum?.egressBytes !== undefined) {
-        pushPoint(appId, 'r2', bucket, 'r2_egress_bytes', ts, Number(row.sum.egressBytes));
-      }
+  // R2 bandwidth (>= 100 KiB)
+  for (const row of acctData.r2BandwidthUsageAdaptiveGroups || []) {
+    const bucket = row.dimensions?.bucketName;
+    if (!bucket) continue;
+    const ts = toBucketTs(row.dimensions?.datetimeFifteenMinutes, 900, bucketTs);
+    const appId = topo.appIdByResource.get(`r2::${bucket}`) || fallbackAppId;
+    const ingress = row.sum?.uploadBytes ?? row.sum?.ingressBytes;
+    const egress = row.sum?.downloadBytes ?? row.sum?.egressBytes;
+    if (ingress !== undefined) {
+      pushPoint(appId, 'r2', bucket, 'r2_ingress_bytes', ts, Number(ingress));
     }
+    if (egress !== undefined) {
+      pushPoint(appId, 'r2', bucket, 'r2_egress_bytes', ts, Number(egress));
+    }
+  }
 
-    // Durable Objects persistent storage
-    for (const row of acctData.durableObjectsStorageGroups || []) {
-      const nsId = row.dimensions?.namespaceId;
-      if (!nsId || row.max?.storedBytes === undefined) continue;
-      const appId = topo.appIdByResource.get(`durable_object::${nsId}`) || fallbackAppId;
-      pushPoint(appId, 'durable_object', nsId, 'do_stored_bytes', bucketTs, Number(row.max.storedBytes));
-    }
+  // Durable Objects persistent storage
+  for (const row of acctData.durableObjectsStorageGroups || []) {
+    const nsId = row.dimensions?.namespaceId;
+    if (!nsId || row.max?.storedBytes === undefined) continue;
+    const appId = topo.appIdByResource.get(`durable_object::${nsId}`) || fallbackAppId;
+    pushPoint(appId, 'durable_object', nsId, 'do_stored_bytes', bucketTs, Number(row.max.storedBytes));
   }
 
   const written = await upsertMetricPoints(db, points);
   const finishedAt = nowIso();
   const status: 'ok' | 'partial' | 'error' =
-    errors.length === 0 ? 'ok' : acctData ? 'partial' : 'error';
+    errors.length === 0 ? 'ok' : slowResult.anySucceeded ? 'partial' : 'error';
 
   await db.batch([
     db
