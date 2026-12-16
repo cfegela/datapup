@@ -3,7 +3,10 @@
   "name": "datapup",
   "main": "src/index.ts",
   "compatibility_date": "2026-01-01",
-  "workers_dev": true,
+  "routes": [
+    { "pattern": "datapup.io", "custom_domain": true },
+    { "pattern": "www.datapup.io", "custom_domain": true }
+  ],
   "observability": {
     "enabled": true
   },

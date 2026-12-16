@@ -66,7 +66,7 @@ Open **http://localhost:8787** — Wrangler serves the SPA frontend, Hono API, C
 
 ---
 
-## Deploying to Cloudflare (`datapup.cfegela.workers.dev`)
+## Deploying to Cloudflare (`datapup.io`)
 
 1. Authenticate Wrangler:
    ```bash
@@ -86,8 +86,7 @@ Open **http://localhost:8787** — Wrangler serves the SPA frontend, Hono API, C
    npx wrangler secret put JWT_ACCESS_SECRET
    npx wrangler secret put TOKEN_ENCRYPTION_KEY
    ```
-5. Deploy Worker, Cron Triggers & Static Assets:
+5. Deploy Worker, Cron Triggers, Custom Domains (`datapup.io` / `www.datapup.io`) & Static Assets:
    ```bash
    npm run deploy
    ```
-   *(When ready to move to `datapup.io`, add `routes` for `datapup.io` and `www.datapup.io` in `wrangler.jsonc`.)*

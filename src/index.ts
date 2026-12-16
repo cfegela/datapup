@@ -19,6 +19,16 @@ import type { AppContext, Env } from './types';
 
 export const app = new Hono<AppContext>();
 
+// Canonical redirect from www.datapup.io -> datapup.io
+app.use('*', async (c, next) => {
+  const url = new URL(c.req.url);
+  if (url.hostname === 'www.datapup.io') {
+    url.hostname = 'datapup.io';
+    return c.redirect(url.toString(), 301);
+  }
+  await next();
+});
+
 // Global middleware
 app.use('*', requestIdMiddleware);
 app.use('*', logger());
