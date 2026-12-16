@@ -119,9 +119,12 @@ export class CloudflareClient {
   private readonly token: string;
   private readonly fetchFn: typeof fetch;
 
-  constructor(token: string, fetchFn: typeof fetch = defaultFetchFn) {
+  constructor(token: string, fetchFn?: typeof fetch) {
     this.token = token;
-    this.fetchFn = fetchFn;
+    const target = fetchFn ?? defaultFetchFn;
+    // Wrap so calling this.fetchFn never binds `this` to CloudflareClient
+    // (required by Cloudflare Workers' global fetch).
+    this.fetchFn = (input, init) => target(input, init);
   }
 
   private authHeaders(): Record<string, string> {

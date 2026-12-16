@@ -1,7 +1,7 @@
 import { applyD1Migrations, env, SELF } from 'cloudflare:test';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { hashPassword } from '../src/auth/password';
-import { setCloudflareFetch } from '../src/cloudflare/client';
+import { CloudflareClient, setCloudflareFetch } from '../src/cloudflare/client';
 import { applyAbrScaling, clampWindowToLimits } from '../src/cloudflare/graphql';
 import { encryptSecret } from '../src/crypto/tokenCrypto';
 import { mapCloudflareAccountWithSecret } from '../src/db/mappers';
@@ -67,6 +67,19 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
 
   afterEach(() => {
     setCloudflareFetch(null);
+  });
+
+  it('never binds CloudflareClient as `this` when invoking fetch', async () => {
+    let seenThis: unknown = 'unset';
+    const strictFetch = function (this: unknown) {
+      seenThis = this;
+      return Promise.resolve(mockJson({ success: true, result: { id: 'tok', status: 'active' } }));
+    } as unknown as typeof fetch;
+
+    const client = new CloudflareClient('tok', strictFetch);
+    const res = await client.verifyToken();
+    expect(res.valid).toBe(true);
+    expect(seenThis).toBeUndefined();
   });
 
   it('applies ABR sampling scaling and clamps GraphQL query windows', () => {

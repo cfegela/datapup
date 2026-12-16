@@ -185,7 +185,7 @@ export async function runFastPoll(
     return { poller_type: 'fast', status: 'error', points_written: 0, errors: [msg] };
   }
 
-  const client = new CloudflareClient(token, opts.fetchFn ?? fetch);
+  const client = new CloudflareClient(token, opts.fetchFn);
   const topo = await loadTopologyLookup(db, account.id);
   const fallbackAppId = topo.sharedAppId || account.id;
   const points: NormalizedMetricPoint[] = [];
@@ -528,7 +528,7 @@ export async function runSlowPoll(
     return { poller_type: 'slow', status: 'error', points_written: 0, errors: [msg] };
   }
 
-  const client = new CloudflareClient(token, opts.fetchFn ?? fetch);
+  const client = new CloudflareClient(token, opts.fetchFn);
   const topo = await loadTopologyLookup(db, account.id);
   const fallbackAppId = topo.sharedAppId || account.id;
   const points: NormalizedMetricPoint[] = [];
@@ -767,7 +767,7 @@ export async function runScheduledTasks(
   cron: string,
   env: Env,
   evaluateAlertsFn: (db: D1Database, env: Env, organizationId: string, cfAccountRecordId: string) => Promise<unknown>,
-  fetchFn: typeof fetch = fetch
+  fetchFn?: typeof fetch
 ): Promise<void> {
   const { results } = await env.DB.prepare(
     `SELECT * FROM cloudflare_accounts WHERE is_enabled = 1 AND token_status <> 'invalid'`

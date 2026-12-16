@@ -255,7 +255,7 @@ export async function runAccountDiscovery(
   db: D1Database,
   env: Env,
   account: CloudflareAccountWithSecret,
-  fetchFn: typeof fetch = fetch
+  fetchFn?: typeof fetch
 ): Promise<DiscoverySummary> {
   const startedAt = nowIso();
   const bucketTs = Math.floor(Date.now() / 1000 / 900) * 900;

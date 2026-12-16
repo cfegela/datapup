@@ -433,7 +433,7 @@ export async function dispatchWebhook(
   env: Env,
   webhookRow: Record<string, unknown>,
   payload: Parameters<typeof formatWebhookBody>[1],
-  fetchFn: typeof fetch = fetch
+  fetchFn?: typeof fetch
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const format = (String(webhookRow.format || 'generic') as WebhookFormat);
   const url = String(webhookRow.url);
@@ -459,7 +459,7 @@ export async function dispatchWebhook(
 
   const now = nowIso();
   try {
-    const res = await fetchFn(url, { method: 'POST', headers, body });
+    const res = await (fetchFn ? fetchFn(url, { method: 'POST', headers, body }) : fetch(url, { method: 'POST', headers, body }));
     const errText = res.ok ? null : `HTTP ${res.status}`;
     await db
       .prepare(
@@ -488,7 +488,7 @@ export async function evaluateAccountAlerts(
   opts: { nowSec?: number; fetchFn?: typeof fetch } = {}
 ): Promise<AlertEvaluationResult> {
   const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
-  const fetchFn = opts.fetchFn ?? fetch;
+  const fetchFn = opts.fetchFn;
 
   const [rulesRes, webhooksRes] = await Promise.all([
     db
