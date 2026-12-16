@@ -57,7 +57,6 @@ export async function accountsListView() {
                                 <tr>
                                     <th>Account</th>
                                     <th>Token Status</th>
-                                    <th>Discovered</th>
                                     <th>Last Sync / Poll</th>
                                     ${isAdmin ? '<th>Actions</th>' : ''}
                                 </tr>
@@ -73,9 +72,6 @@ export async function accountsListView() {
                                         </td>
                                         <td data-label="Token Status">
                                             <span class="badge ${a.token_status === 'valid' ? 'badge-success' : 'badge-danger'}">${escapeHtml(a.token_status)}</span>
-                                        </td>
-                                        <td data-label="Discovered">
-                                            ${a.app_count ?? 0} app(s) &middot; ${a.resource_count ?? 0} resource(s)
                                         </td>
                                         <td data-label="Last Sync / Poll">
                                             <div style="font-size: 0.8rem; color: var(--text-secondary);">

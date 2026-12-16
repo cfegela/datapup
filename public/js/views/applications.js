@@ -1,7 +1,6 @@
 import { api } from '../api.js';
 import { auth } from '../auth.js';
 import { escapeHtml, formatRelativeTime } from '../utils/formatting.js';
-import { resourceTypeBadgeClass, resourceTypeLabel } from '../utils/helpers.js';
 
 export async function applicationsListView() {
     const container = document.getElementById('view-container');
@@ -163,22 +162,13 @@ export async function applicationsListView() {
                             <tr>
                                 <th>Application</th>
                                 <th>Account</th>
-                                <th>Bound Infrastructure</th>
-                                <th>Routes / Domains</th>
                                 <th>Alerts</th>
                                 <th>Last Seen</th>
                                 <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody>
-                            ${filtered.map(app => {
-                                const counts = app.resource_counts || {};
-                                const chips = Object.entries(counts)
-                                    .filter(([, n]) => n > 0)
-                                    .map(([type, n]) => `<span class="badge ${resourceTypeBadgeClass(type)}">${escapeHtml(resourceTypeLabel(type))}: ${n}</span>`)
-                                    .join('');
-                                const endpoints = [...(app.custom_domains || []), ...(app.routes || [])];
-                                return `
+                            ${filtered.map(app => `
                                     <tr>
                                         <td data-label="Application">
                                             <a href="/applications/${app.id}" style="color: var(--primary); font-weight: 600; text-decoration: none;">
@@ -188,14 +178,6 @@ export async function applicationsListView() {
                                             ${app.status === 'archived' ? ' <span class="badge badge-closed">Archived</span>' : ''}
                                         </td>
                                         <td data-label="Account">${escapeHtml(app.account_name || '-')}</td>
-                                        <td data-label="Bound Infrastructure">
-                                            <div class="binding-chips">${chips || '<span style="color: var(--text-secondary);">Worker only</span>'}</div>
-                                        </td>
-                                        <td data-label="Routes / Domains">
-                                            ${endpoints.length > 0
-                                                ? endpoints.slice(0, 2).map(r => `<code class="code-snippet">${escapeHtml(r)}</code>`).join(' ') + (endpoints.length > 2 ? ` <small style="color: var(--text-secondary);">+${endpoints.length - 2}</small>` : '')
-                                                : '<span style="color: var(--text-secondary);">-</span>'}
-                                        </td>
                                         <td data-label="Alerts">
                                             ${(app.firing_alerts ?? 0) > 0
                                                 ? `<span class="badge badge-danger">${app.firing_alerts} active</span>`
@@ -206,8 +188,7 @@ export async function applicationsListView() {
                                             <a href="/applications/${app.id}" class="btn btn-primary btn-sm">Dashboard</a>
                                         </td>
                                     </tr>
-                                `;
-                            }).join('')}
+                                `).join('')}
                         </tbody>
                     </table>
                 </div>

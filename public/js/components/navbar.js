@@ -29,8 +29,8 @@ class Navbar {
         const links = [
             ...(auth.hasOrganization() ? [
                 ['/applications', 'Applications'],
-                ['/accounts', 'Cloudflare Accounts'],
                 ['/alerts', 'Alerts'],
+                ['/accounts', 'Accounts'],
             ] : []),
             ['/manage', 'Manage'],
         ];
