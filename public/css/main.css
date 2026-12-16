@@ -783,6 +783,61 @@ tr:hover {
     word-break: break-word;
 }
 
+.log-message-cell {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.8rem;
+    max-width: 520px;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.log-row {
+    cursor: pointer;
+}
+
+.log-row:hover td {
+    background: var(--bg-gray);
+}
+
+.log-detail-row td {
+    background: #f8fafc;
+    padding: 0.75rem 1rem;
+}
+
+.log-json-pre {
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.75rem;
+    line-height: 1.45;
+    max-height: 320px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 0.75rem 1rem;
+    border-radius: 0.375rem;
+}
+
+.log-callout {
+    background: #fffbeb;
+    border: 1px solid #fcd34d;
+    border-radius: 0.5rem;
+    padding: 1rem 1.25rem;
+    margin-bottom: 1.25rem;
+    color: #78350f;
+    font-size: 0.875rem;
+}
+
+.log-callout strong {
+    display: block;
+    margin-bottom: 0.35rem;
+}
+
+.log-callout ul {
+    margin: 0.5rem 0 0 1.25rem;
+}
+
 .accounts-table th:nth-child(2),
 .accounts-table th:nth-child(3),
 .accounts-table td[data-label="Token Status"],

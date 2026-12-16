@@ -23,6 +23,7 @@ import { mapCloudflareAccountWithSecret } from '../db/mappers';
 import type { CloudflareAccountWithSecret, Env, ResourceType } from '../types';
 import { nowIso } from '../utils/validation';
 import { runAccountDiscovery, SHARED_BUCKET_SCRIPT } from './discovery';
+import { syncAccountErrorGroups } from './logs';
 
 export interface NormalizedMetricPoint {
   organization_id: string;
@@ -581,6 +582,19 @@ export async function runFastPoll(
   }
 
   const written = await upsertMetricPoints(db, points);
+
+  // Best-effort sync of deduplicated hourly Worker error/exception groups via Workers Observability API.
+  // Never marks the slow poll as failed when the account token doesn't grant Observability permission.
+  try {
+    await syncAccountErrorGroups(db, env, account, {
+      fetchFn: opts.fetchFn,
+      nowSec,
+      lookbackMinutes: opts.lookbackMinutes ?? 60,
+    });
+  } catch {
+    // Non-fatal: metrics polling succeeds independently of Workers Logs availability
+  }
+
   const finishedAt = nowIso();
   const status: 'ok' | 'partial' | 'error' =
     errors.length === 0 ? 'ok' : acctResult.anySucceeded ? 'partial' : 'error';
@@ -826,6 +840,19 @@ export async function runSlowPoll(
   }
 
   const written = await upsertMetricPoints(db, points);
+
+  // Best-effort sync of deduplicated hourly Worker error/exception groups via Workers Observability API.
+  // Never marks the slow poll as failed when the account token doesn't grant Observability permission.
+  try {
+    await syncAccountErrorGroups(db, env, account, {
+      fetchFn: opts.fetchFn,
+      nowSec,
+      lookbackMinutes: opts.lookbackMinutes ?? 60,
+    });
+  } catch {
+    // Non-fatal: metrics polling succeeds independently of Workers Logs availability
+  }
+
   const finishedAt = nowIso();
   const status: 'ok' | 'partial' | 'error' =
     errors.length === 0 ? 'ok' : slowResult.anySucceeded ? 'partial' : 'error';
@@ -866,22 +893,25 @@ export async function runSlowPoll(
 }
 
 export const TELEMETRY_RETENTION_DAYS = 30;
+export const ERROR_GROUPS_RETENTION_DAYS = 14;
 export const ALERT_HISTORY_RETENTION_DAYS = 90;
 
 /**
  * Prunes expired telemetry points, slow queries, poll runs (>30d),
- * and resolved alert history (>90d) to keep D1 storage bounded.
+ * grouped worker errors (>14d), and resolved alert history (>90d) to keep D1 storage bounded.
  */
 export async function pruneOldTelemetry(
   db: D1Database,
   nowSec = Math.floor(Date.now() / 1000)
 ): Promise<void> {
   const telemetryCutoff = nowSec - TELEMETRY_RETENTION_DAYS * 86400;
+  const errorGroupsCutoff = nowSec - ERROR_GROUPS_RETENTION_DAYS * 86400;
   const alertCutoffIso = new Date((nowSec - ALERT_HISTORY_RETENTION_DAYS * 86400) * 1000).toISOString();
   await db.batch([
     db.prepare(`DELETE FROM metric_points WHERE bucket_ts < ?`).bind(telemetryCutoff),
     db.prepare(`DELETE FROM d1_slow_queries WHERE bucket_ts < ?`).bind(telemetryCutoff),
     db.prepare(`DELETE FROM poll_runs WHERE bucket_ts < ?`).bind(telemetryCutoff),
+    db.prepare(`DELETE FROM worker_error_groups WHERE bucket_ts < ?`).bind(errorGroupsCutoff),
     db
       .prepare(`DELETE FROM alert_events WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ?`)
       .bind(alertCutoffIso),

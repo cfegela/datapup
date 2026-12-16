@@ -6,6 +6,7 @@ import { decryptSecret, signHmacSha256 } from '../crypto/tokenCrypto';
 import { mapAlertRule } from '../db/mappers';
 import type { AlertRule, AlertSeverity, Env, WebhookFormat } from '../types';
 import { nowIso, safeJsonParse, validateWebhookUrl } from '../utils/validation';
+import { getTopRecentErrorForApp } from './logs';
 
 const SEVERITY_RANK: Record<AlertSeverity, number> = {
   low: 1,
@@ -125,14 +126,25 @@ async function evaluateSingleRule(
         const pct = reqs > 0 ? (errs / reqs) * 100 : 0;
         return { ok: reqs >= minReqs && pct > rule.threshold_value, value: Number(pct.toFixed(2)) };
       });
+      let summary = `Worker "${resourceId}" error rate ${res.latestValue}% exceeded ${rule.threshold_value}% for ${windowMin} consecutive minutes`;
+      const details: Record<string, unknown> = { window_minutes: windowMin, error_rate_pct: res.latestValue };
+      if (res.breached) {
+        const topErr = await getTopRecentErrorForApp(db, rule.organization_id, appId, nowSec);
+        if (topErr) {
+          summary += ` — Top error: ${topErr.message.slice(0, 160)} (${topErr.occurrence_count}x)`;
+          details.top_error_message = topErr.message;
+          details.top_error_count = topErr.occurrence_count;
+          if (topErr.outcome) details.top_error_outcome = topErr.outcome;
+        }
+      }
       findings.push({
         appId,
         resourceType: 'worker',
         resourceId,
         breached: res.breached,
         metricValue: res.latestValue,
-        summary: `Worker "${resourceId}" error rate ${res.latestValue}% exceeded ${rule.threshold_value}% for ${windowMin} consecutive minutes`,
-        details: { window_minutes: windowMin, error_rate_pct: res.latestValue },
+        summary,
+        details,
       });
     }
   } else if (rule.rule_key === 'static_asset_404_surge') {

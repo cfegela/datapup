@@ -10,6 +10,7 @@ const TOKEN_MATRIX = [
     ['Workers R2 Storage', 'Account', 'Read', 'Enumerate R2 storage buckets and configurations'],
     ['Workers KV / Durable Objects', 'Account', 'Read', 'Discover Durable Object namespaces via DO Namespace REST endpoints'],
     ['Zones', 'Account', 'Read', 'Map incoming edge routes and custom domain hostnames to Worker applications'],
+    ['Workers Observability', 'Account', 'Read', 'On-demand Live Workers Logs and deduplicated exception grouping (optional)'],
 ];
 
 export async function accountsListView() {

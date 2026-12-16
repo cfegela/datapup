@@ -9,6 +9,7 @@
 import { mapApplication, mapResource } from '../db/mappers';
 import type { Application, DiscoveredResource } from '../types';
 import { safeJsonParse } from '../utils/validation';
+import { getApplicationErrorGroups, type ErrorGroupSummary } from './logs';
 
 export type TimeframeKey = '1h' | '6h' | '24h' | '7d';
 
@@ -278,6 +279,9 @@ export interface DashboardPayload {
         total_neurons: number;
       };
     };
+    logs: {
+      recent_errors: ErrorGroupSummary[];
+    };
   };
 }
 
@@ -307,7 +311,7 @@ export async function buildApplicationDashboard(
   const fastTimeline = buildTimeline(startSec, nowSec, spec.fastStepSec);
   const slowTimeline = buildTimeline(startSec, nowSec, spec.slowStepSec);
 
-  const [resourcesRes, metricsRes, pollRunsRes, slowQueriesRes] = await Promise.all([
+  const [resourcesRes, metricsRes, pollRunsRes, slowQueriesRes, recentErrors] = await Promise.all([
     db
       .prepare(
         `SELECT * FROM discovered_resources
@@ -360,6 +364,7 @@ export async function buildApplicationDashboard(
         avg_duration_ms: number;
         max_duration_ms: number;
       }>(),
+    getApplicationErrorGroups(db, organizationId, appId, Math.floor(startSec / 3600) * 3600, 10),
   ]);
 
   const resources = resourcesRes.results.map(mapResource);
@@ -600,6 +605,9 @@ export async function buildApplicationDashboard(
           neurons: aiNeurons,
           total_neurons: sumNonNull(aiNeurons),
         },
+      },
+      logs: {
+        recent_errors: recentErrors,
       },
     },
   };

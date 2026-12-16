@@ -12,6 +12,12 @@ import {
   runAccountDiscovery,
   SHARED_BUCKET_SCRIPT,
 } from '../src/services/discovery';
+import {
+  computeErrorFingerprint,
+  fetchApplicationLiveLogs,
+  normalizeErrorTemplate,
+  syncAccountErrorGroups,
+} from '../src/services/logs';
 import { pruneOldTelemetry, runFastPoll, runSlowPoll, upsertMetricPoints } from '../src/services/poller';
 
 const BASE = 'http://localhost';
@@ -942,5 +948,186 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       .bind(orgId)
       .all<{ bucket_ts: number }>();
     expect(remaining.results.map((r) => r.bucket_ts)).toEqual([recentTs]);
+  });
+
+  it('queries live Workers Observability logs, deduplicates hourly error fingerprints, enriches alerts, and handles missing permissions gracefully', async () => {
+    const { orgId, account } = await setupOrgAndAccount();
+    const { ensureDefaultAlertRules } = await import('../src/services/discovery');
+    await ensureDefaultAlertRules(env.DB, orgId, account.id);
+
+    const nowSec = Math.floor(Date.now() / 1000 / 60) * 60;
+    const nowMs = nowSec * 1000;
+    const nowIsoStr = new Date(nowMs).toISOString();
+    const appId = crypto.randomUUID();
+    const sharedAppId = crypto.randomUUID();
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'checkout-worker', 'checkout-worker', 0, 'active', ?, ?, ?)`
+      ).bind(appId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr),
+      env.DB.prepare(
+        `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'Account Shared Infrastructure', '__shared__', 1, 'active', ?, ?, ?)`
+      ).bind(sharedAppId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr),
+    ]);
+
+    // 1. Verify template normalization collapses UUIDs and large numbers into the same fingerprint
+    const t1 = normalizeErrorTemplate('D1_ERROR: user 550e8400-e29b-41d4-a716-446655440000 failed on order 982341');
+    const t2 = normalizeErrorTemplate('D1_ERROR: user 123e4567-e89b-12d3-a456-426614174000 failed on order 112233');
+    expect(t1).toBe(t2);
+    expect(await computeErrorFingerprint('D1_ERROR: user 550e8400-e29b-41d4-a716-446655440000', 'exception')).toBe(
+      await computeErrorFingerprint('D1_ERROR: user 123e4567-e89b-12d3-a456-426614174000', 'exception')
+    );
+
+    // 2. Sync deduplicated hourly error groups via mocked Workers Observability API
+    const obsFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/workers/observability/telemetry/query`)) {
+        const payload = JSON.parse(String(init?.body || '{}')) as {
+          parameters?: { filters?: Array<{ key: string; value?: unknown }> };
+        };
+        const filters = payload.parameters?.filters || [];
+        const isExceptionQuery = filters.some((f) => f.key === '$workers.outcome');
+        if (isExceptionQuery) {
+          return mockJson({
+            success: true,
+            result: {
+              events: {
+                events: [
+                  {
+                    timestamp: nowMs - 10_000,
+                    $metadata: { id: 'ev-1', service: 'checkout-worker', requestId: 'req-1' },
+                    $workers: {
+                      outcome: 'exception',
+                      eventType: 'fetch',
+                      cpuTimeMs: 4.5,
+                      wallTimeMs: 22.1,
+                      exceptions: [{ name: 'TypeError', message: 'Cannot read properties of undefined for user 550e8400-e29b-41d4-a716-446655440000' }],
+                      event: { request: { method: 'POST', url: 'https://api.example.com/checkout' }, response: { status: 500 } },
+                    },
+                  },
+                  {
+                    timestamp: nowMs - 5_000,
+                    $metadata: { id: 'ev-2', service: 'checkout-worker', requestId: 'req-2' },
+                    $workers: {
+                      outcome: 'exception',
+                      eventType: 'fetch',
+                      exceptions: [{ name: 'TypeError', message: 'Cannot read properties of undefined for user 123e4567-e89b-12d3-a456-426614174000' }],
+                      event: { request: { method: 'POST', url: 'https://api.example.com/checkout' }, response: { status: 500 } },
+                    },
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return mockJson({
+          success: true,
+          result: {
+            events: {
+              events: [
+                {
+                  timestamp: nowMs - 2_000,
+                  $metadata: { id: 'ev-3', service: 'checkout-worker', level: 'error', message: 'Stripe webhook signature invalid' },
+                  $workers: { eventType: 'fetch', outcome: 'ok', cpuTimeMs: 2.0 },
+                },
+                // Duplicate ev-1 across both queries should NOT double-count
+                {
+                  timestamp: nowMs - 10_000,
+                  $metadata: { id: 'ev-1', service: 'checkout-worker', level: 'error', message: 'TypeError: Cannot read properties of undefined for user 550e8400-e29b-41d4-a716-446655440000' },
+                  $workers: { outcome: 'exception', eventType: 'fetch' },
+                },
+              ],
+            },
+          },
+        });
+      }
+      return mockJson({ success: false }, 404);
+    };
+
+    const syncRes = await syncAccountErrorGroups(env.DB, env, account, { fetchFn: obsFetch, nowSec });
+    expect(syncRes.groups_written).toBe(2); // TypeError (2 hits collapsed) + Stripe webhook (1 hit)
+
+    // 3. Dashboard includes recent_errors
+    const dash = await buildApplicationDashboard(env.DB, orgId, appId, '1h', nowSec);
+    expect(dash!.panels.logs.recent_errors).toHaveLength(2);
+    expect(dash!.panels.logs.recent_errors[0].occurrence_count).toBe(2);
+    expect(dash!.panels.logs.recent_errors[0].message).toContain('TypeError');
+
+    // 4. Live logs proxy returns normalized events + grouped errors; non-worker returns available:false
+    const liveRes = await fetchApplicationLiveLogs(env.DB, env, orgId, appId, {
+      timeframe: '1h',
+      level: 'all',
+      nowSec,
+      fetchFn: obsFetch,
+    });
+    expect(liveRes?.available).toBe(true);
+    expect(liveRes?.events.length).toBeGreaterThan(0);
+    expect(liveRes?.error_groups).toHaveLength(2);
+
+    const sharedLive = await fetchApplicationLiveLogs(env.DB, env, orgId, sharedAppId, {
+      timeframe: '1h',
+      nowSec,
+      fetchFn: obsFetch,
+    });
+    expect(sharedLive?.available).toBe(false);
+
+    // 5. worker_error_spike alert summary is enriched with the top error message
+    const spikePts = [];
+    for (let i = 4; i >= 0; i--) {
+      spikePts.push(
+        {
+          organization_id: orgId,
+          cf_account_record_id: account.id,
+          account_id: CF_ACCOUNT_ID,
+          app_id: appId,
+          resource_type: 'worker' as const,
+          resource_id: 'checkout-worker',
+          metric_name: 'requests',
+          bucket_ts: nowSec - i * 60,
+          metric_value: 100,
+          tags_json: null,
+        },
+        {
+          organization_id: orgId,
+          cf_account_record_id: account.id,
+          account_id: CF_ACCOUNT_ID,
+          app_id: appId,
+          resource_type: 'worker' as const,
+          resource_id: 'checkout-worker',
+          metric_name: 'errors',
+          bucket_ts: nowSec - i * 60,
+          metric_value: 15,
+          tags_json: null,
+        }
+      );
+    }
+    await upsertMetricPoints(env.DB, spikePts);
+    await evaluateAccountAlerts(env.DB, env, orgId, account.id, { nowSec });
+
+    const alertRow = await env.DB.prepare(
+      `SELECT summary FROM alert_events WHERE organization_id = ? AND resource_id = 'checkout-worker' AND status = 'firing'`
+    )
+      .bind(orgId)
+      .first<{ summary: string }>();
+    expect(alertRow?.summary).toContain('Top error: TypeError');
+    expect(alertRow?.summary).toContain('(2x)');
+
+    // 6. Missing Workers Observability permission fails softly without throwing
+    const forbiddenFetch: typeof fetch = async () =>
+      mockJson({ success: false, errors: [{ code: 10000, message: 'Authentication error: missing Workers Observability permission' }] }, 403);
+
+    const permLive = await fetchApplicationLiveLogs(env.DB, env, orgId, appId, {
+      timeframe: '1h',
+      nowSec,
+      fetchFn: forbiddenFetch,
+    });
+    expect(permLive?.available).toBe(false);
+    expect(permLive?.permission_missing).toBe(true);
+
+    const permSync = await syncAccountErrorGroups(env.DB, env, account, { fetchFn: forbiddenFetch, nowSec });
+    expect(permSync.permission_missing).toBe(true);
+    expect(permSync.groups_written).toBe(0);
   });
 });

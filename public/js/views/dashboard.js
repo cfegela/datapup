@@ -74,7 +74,193 @@ export async function applicationDashboardView(params) {
     }
 
     let timeframe = '1h';
+    let activeTab = 'overview';
+    let logLevel = 'all';
+    let logSearch = '';
     const isAdmin = auth.isOrgAdmin();
+
+    function levelBadgeClass(level, outcome) {
+        if (outcome && outcome !== 'ok') return 'badge-danger';
+        if (level === 'error') return 'badge-danger';
+        if (level === 'warn') return 'badge-warning';
+        return 'badge-primary';
+    }
+
+    function formatLogTimestamp(iso) {
+        if (!iso) return '-';
+        try {
+            return new Date(iso).toLocaleString([], {
+                month: 'short',
+                day: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+            });
+        } catch {
+            return iso;
+        }
+    }
+
+    async function renderLogsPanel(logsRoot) {
+        logsRoot.innerHTML = '<div class="loading">Querying Cloudflare Workers Logs...</div>';
+        try {
+            const data = await api.getApplicationLogs(appId, {
+                timeframe,
+                level: logLevel,
+                search: logSearch,
+                limit: 100,
+            });
+
+            const groups = data.error_groups || [];
+            const events = data.events || [];
+
+            logsRoot.innerHTML = `
+                <div class="card" style="margin-bottom: 1.25rem;">
+                    <div class="filter-bar" style="margin-bottom: 0;">
+                        <select id="log-level-select" class="form-select" aria-label="Log level filter">
+                            <option value="all" ${logLevel === 'all' ? 'selected' : ''}>All Levels</option>
+                            <option value="error" ${logLevel === 'error' ? 'selected' : ''}>Errors Only</option>
+                            <option value="warn" ${logLevel === 'warn' ? 'selected' : ''}>Warnings</option>
+                            <option value="exception" ${logLevel === 'exception' ? 'selected' : ''}>Uncaught Exceptions</option>
+                        </select>
+                        <input type="search" id="log-search-input" class="form-input" placeholder="Search log messages or paths..." value="${escapeHtml(logSearch)}" style="min-width: 260px; flex: 1;" />
+                        <button type="button" id="log-refresh-btn" class="btn btn-primary btn-sm">Query Logs</button>
+                    </div>
+                </div>
+
+                ${!data.available ? `
+                    <div class="log-callout">
+                        <strong>${data.permission_missing ? 'Workers Observability API permission required' : 'Live Workers Logs unavailable'}</strong>
+                        <div>${escapeHtml(data.error || data.reason || 'Unable to query Cloudflare Workers Observability API.')}</div>
+                        ${data.permission_missing ? `
+                            <ul>
+                                <li>In Cloudflare Dashboard &rarr; API Tokens, add <code>Account &rarr; Workers Observability &rarr; Read</code> to your token.</li>
+                                <li>Ensure <code>"observability": { "enabled": true }</code> is enabled in the Worker's <code>wrangler.jsonc</code> / <code>wrangler.toml</code>.</li>
+                            </ul>
+                        ` : ''}
+                    </div>
+                ` : ''}
+
+                ${groups.length > 0 ? `
+                    <div class="card" style="margin-bottom: 1.25rem;">
+                        <h3 class="card-header" style="font-size: 1rem;">Grouped Errors &amp; Exceptions (${timeframe})</h3>
+                        <div class="table-container">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Level / Outcome</th>
+                                        <th>Error Message</th>
+                                        <th>Hits</th>
+                                        <th>Last Seen</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${groups.map(g => `
+                                        <tr>
+                                            <td data-label="Level / Outcome">
+                                                <span class="badge ${levelBadgeClass(g.level, g.outcome)}">${escapeHtml(g.outcome && g.outcome !== 'ok' ? g.outcome : g.level)}</span>
+                                            </td>
+                                            <td data-label="Error Message" class="log-message-cell">
+                                                ${escapeHtml(g.message)}
+                                                ${g.sample_url ? `<br><small style="color: var(--text-secondary);">${escapeHtml(g.sample_url)}${g.sample_status ? ` (${g.sample_status})` : ''}</small>` : ''}
+                                            </td>
+                                            <td data-label="Hits"><strong>${formatCompactNumber(g.occurrence_count)}</strong></td>
+                                            <td data-label="Last Seen" style="white-space: nowrap;">${formatRelativeTime(g.last_seen_at)}</td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                ` : ''}
+
+                ${data.available ? `
+                    <div class="card">
+                        <div class="dashboard-row-header" style="margin-bottom: 0.75rem;">
+                            <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Live Workers Logs (${events.length})</h3>
+                            <small style="color: var(--text-secondary);">Pulled on-demand from Cloudflare &middot; Click any row to inspect JSON</small>
+                        </div>
+                        ${events.length === 0 ? `
+                            <p style="color: var(--text-secondary); font-size: 0.875rem;">
+                                No log events matched this filter in the last ${escapeHtml(timeframe)}.
+                                Make sure <code>observability.enabled = true</code> is set in the Worker's Wrangler config.
+                            </p>
+                        ` : `
+                            <div class="table-container">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Timestamp</th>
+                                            <th>Level</th>
+                                            <th>Event / HTTP</th>
+                                            <th>Message</th>
+                                            <th>Timing</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        ${events.map((ev, idx) => `
+                                            <tr class="log-row" data-log-idx="${idx}">
+                                                <td data-label="Timestamp" style="white-space: nowrap; font-size: 0.8rem;">${escapeHtml(formatLogTimestamp(ev.timestamp))}</td>
+                                                <td data-label="Level">
+                                                    <span class="badge ${levelBadgeClass(ev.level, ev.outcome)}">${escapeHtml(ev.outcome && ev.outcome !== 'ok' ? ev.outcome : ev.level)}</span>
+                                                </td>
+                                                <td data-label="Event / HTTP" style="white-space: nowrap; font-size: 0.8rem;">
+                                                    ${ev.request_method
+                                                        ? `<code class="code-snippet">${escapeHtml(ev.request_method)}${ev.response_status ? ` ${ev.response_status}` : ''}</code>`
+                                                        : `<span class="badge badge-closed">${escapeHtml(ev.event_type || 'log')}</span>`}
+                                                </td>
+                                                <td data-label="Message" class="log-message-cell">${escapeHtml(ev.message)}</td>
+                                                <td data-label="Timing" style="white-space: nowrap; font-size: 0.8rem; color: var(--text-secondary);">
+                                                    ${ev.cpu_time_ms !== null ? `CPU ${formatMs(ev.cpu_time_ms)}` : ''}
+                                                    ${ev.wall_time_ms !== null ? `${ev.cpu_time_ms !== null ? ' / ' : ''}Wall ${formatMs(ev.wall_time_ms)}` : (ev.cpu_time_ms === null ? '-' : '')}
+                                                </td>
+                                            </tr>
+                                            <tr class="log-detail-row" data-log-detail="${idx}" style="display: none;">
+                                                <td colspan="5"><pre class="log-json-pre">${escapeHtml(JSON.stringify(ev.details, null, 2))}</pre></td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        `}
+                    </div>
+                ` : ''}
+            `;
+
+            const levelSelect = logsRoot.querySelector('#log-level-select');
+            const searchInput = logsRoot.querySelector('#log-search-input');
+            const refreshBtn = logsRoot.querySelector('#log-refresh-btn');
+
+            const runQuery = () => {
+                logLevel = levelSelect.value;
+                logSearch = searchInput.value.trim();
+                renderLogsPanel(logsRoot);
+            };
+
+            if (levelSelect) levelSelect.addEventListener('change', runQuery);
+            if (refreshBtn) refreshBtn.addEventListener('click', runQuery);
+            if (searchInput) {
+                searchInput.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        runQuery();
+                    }
+                });
+            }
+
+            logsRoot.querySelectorAll('.log-row').forEach(row => {
+                row.addEventListener('click', () => {
+                    const idx = row.dataset.logIdx;
+                    const detailRow = logsRoot.querySelector(`.log-detail-row[data-log-detail="${idx}"]`);
+                    if (detailRow) {
+                        detailRow.style.display = detailRow.style.display === 'none' ? '' : 'none';
+                    }
+                });
+            });
+        } catch (err) {
+            logsRoot.innerHTML = `<div class="card"><p style="color: var(--danger);">Failed to query live logs: ${escapeHtml(err.message)}</p></div>`;
+        }
+    }
 
     async function render() {
         destroyCharts();
@@ -88,6 +274,15 @@ export async function applicationDashboardView(params) {
             ]);
 
             const { application: app, summary, panels, resources } = dash;
+            const isWorkerApp =
+                !app.is_shared_bucket &&
+                Boolean(app.script_name) &&
+                !app.script_name.startsWith('pages:') &&
+                !app.script_name.startsWith('zone:');
+            if (!isWorkerApp && activeTab === 'logs') {
+                activeTab = 'overview';
+            }
+            const recentErrors = panels.logs?.recent_errors || [];
             const siblingApps = allAccountApps.filter(
                 (a) => a.cf_account_record_id === app.cf_account_record_id && a.status === 'active'
             );
@@ -114,6 +309,12 @@ export async function applicationDashboardView(params) {
                             </p>
                         </div>
                         <div class="actions">
+                            ${isWorkerApp ? `
+                            <div class="timeframe-bar" role="tablist" aria-label="Dashboard view">
+                                <button type="button" class="timeframe-btn dashboard-tab-btn ${activeTab === 'overview' ? 'active' : ''}" data-tab="overview">Overview</button>
+                                <button type="button" class="timeframe-btn dashboard-tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Live Logs${recentErrors.length > 0 ? ` (${recentErrors.length})` : ''}</button>
+                            </div>
+                            ` : ''}
                             <div class="timeframe-bar" role="group" aria-label="Timeframe">
                                 ${['1h', '6h', '24h', '7d'].map(tf => `
                                     <button type="button" class="timeframe-btn ${timeframe === tf ? 'active' : ''}" data-tf="${tf}">${tf}</button>
@@ -123,6 +324,8 @@ export async function applicationDashboardView(params) {
                             <a href="/applications" class="btn btn-secondary btn-sm">All Apps</a>
                         </div>
                     </div>
+
+                    ${activeTab === 'logs' ? `<div id="live-logs-root"></div>` : `
 
                     <!-- Top KPI Bar -->
                     <div class="kpi-grid">
@@ -181,6 +384,36 @@ export async function applicationDashboardView(params) {
                                 <div class="chart-canvas-wrap"><canvas id="chart-subrequests"></canvas></div>
                             </div>
                         </div>
+                        ${recentErrors.length > 0 ? `
+                        <div class="card" style="margin-top: 1.25rem;">
+                            <div class="dashboard-row-header" style="margin-bottom: 0.75rem;">
+                                <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Recent Errors &amp; Exceptions (${recentErrors.length})</h3>
+                                <button type="button" class="btn btn-secondary btn-sm" id="open-error-logs-btn">Inspect Live Error Logs &rarr;</button>
+                            </div>
+                            <div class="table-container">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Type</th>
+                                            <th>Message</th>
+                                            <th>Hits</th>
+                                            <th>Last Seen</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        ${recentErrors.slice(0, 5).map(g => `
+                                            <tr>
+                                                <td data-label="Type"><span class="badge ${levelBadgeClass(g.level, g.outcome)}">${escapeHtml(g.outcome && g.outcome !== 'ok' ? g.outcome : g.level)}</span></td>
+                                                <td data-label="Message" class="log-message-cell">${escapeHtml(g.message)}</td>
+                                                <td data-label="Hits"><strong>${formatCompactNumber(g.occurrence_count)}</strong></td>
+                                                <td data-label="Last Seen" style="white-space: nowrap;">${formatRelativeTime(g.last_seen_at)}</td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                        ` : ''}
                     </section>
 
                     <!-- Row 2: D1 SQL Database Panel (Conditional) -->
@@ -389,11 +622,28 @@ export async function applicationDashboardView(params) {
                             </table>
                         </div>
                     </section>
+                    `}
                 </div>
             `;
 
             // Bind controls
-            container.querySelectorAll('.timeframe-btn').forEach(btn => {
+            container.querySelectorAll('.dashboard-tab-btn').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    activeTab = btn.dataset.tab;
+                    render();
+                });
+            });
+
+            const openErrorLogsBtn = container.querySelector('#open-error-logs-btn');
+            if (openErrorLogsBtn) {
+                openErrorLogsBtn.addEventListener('click', () => {
+                    activeTab = 'logs';
+                    logLevel = 'error';
+                    render();
+                });
+            }
+
+            container.querySelectorAll('.timeframe-btn[data-tf]').forEach(btn => {
                 btn.addEventListener('click', () => {
                     timeframe = btn.dataset.tf;
                     render();
@@ -427,7 +677,12 @@ export async function applicationDashboardView(params) {
                 });
             });
 
-            renderAllCharts(dash);
+            if (activeTab === 'logs') {
+                const logsRoot = container.querySelector('#live-logs-root');
+                if (logsRoot) await renderLogsPanel(logsRoot);
+            } else {
+                renderAllCharts(dash);
+            }
         } catch (error) {
             container.innerHTML = `
                 <div class="card">

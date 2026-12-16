@@ -148,6 +148,16 @@ class APIClient {
         return this.request(`/applications/${id}/dashboard?timeframe=${encodeURIComponent(timeframe)}`);
     }
 
+    async getApplicationLogs(id, params = {}) {
+        const qs = new URLSearchParams();
+        if (params.timeframe) qs.set('timeframe', params.timeframe);
+        if (params.level) qs.set('level', params.level);
+        if (params.search) qs.set('search', params.search);
+        if (params.limit) qs.set('limit', String(params.limit));
+        const suffix = qs.toString() ? `?${qs}` : '';
+        return this.request(`/applications/${id}/logs${suffix}`);
+    }
+
     async reassignResource(resourceId, appId) {
         return this.request(`/applications/resources/${resourceId}/assign`, {
             method: 'PATCH',

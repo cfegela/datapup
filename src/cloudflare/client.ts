@@ -103,6 +103,162 @@ export interface CfPagesProject {
   created_on?: string;
 }
 
+export interface ObservabilityFilter {
+  key: string;
+  operation: 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'includes' | 'exists';
+  type: 'string' | 'number' | 'boolean';
+  value?: string | number | boolean;
+}
+
+export interface ObservabilityLogQuery {
+  fromMs: number;
+  toMs: number;
+  scriptName?: string;
+  filters?: ObservabilityFilter[];
+  filterCombination?: 'and' | 'or';
+  search?: string;
+  limit?: number;
+}
+
+export interface NormalizedLogEvent {
+  id: string;
+  timestamp: string;
+  timestamp_ms: number;
+  script_name: string;
+  level: 'error' | 'warn' | 'info' | 'debug';
+  outcome: string | null;
+  event_type: string | null;
+  message: string;
+  request_method: string | null;
+  request_url: string | null;
+  response_status: number | null;
+  request_id: string | null;
+  cpu_time_ms: number | null;
+  wall_time_ms: number | null;
+  details: Record<string, unknown>;
+}
+
+export interface ObservabilityQueryResult {
+  ok: boolean;
+  events: NormalizedLogEvent[];
+  permissionMissing?: boolean;
+  status: number;
+  error?: string;
+}
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+export function normalizeObservabilityEvent(rawInput: unknown): NormalizedLogEvent | null {
+  const raw = asRecord(rawInput);
+  if (Object.keys(raw).length === 0) return null;
+
+  const meta = asRecord(raw.$metadata);
+  const workers = asRecord(raw.$workers);
+  const ev = asRecord(workers.event);
+  const req = asRecord(ev.request);
+  const res = asRecord(ev.response);
+
+  let tsMs = Date.now();
+  const rawTs = raw.timestamp ?? meta.timestamp;
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+    tsMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
+  } else if (typeof rawTs === 'string') {
+    const parsed = Date.parse(rawTs);
+    if (!Number.isNaN(parsed)) tsMs = parsed;
+  }
+
+  const scriptName = String(meta.service || workers.scriptName || 'unknown');
+  const outcome = typeof workers.outcome === 'string' && workers.outcome ? workers.outcome : null;
+  const eventType =
+    typeof workers.eventType === 'string' && workers.eventType
+      ? workers.eventType
+      : typeof meta.type === 'string' && meta.type
+        ? meta.type
+        : null;
+  const requestMethod = typeof req.method === 'string' ? req.method : null;
+  const requestUrl = typeof req.url === 'string' ? req.url : null;
+  const responseStatus = typeof res.status === 'number' && Number.isFinite(res.status) ? res.status : null;
+  const requestId =
+    typeof meta.requestId === 'string'
+      ? meta.requestId
+      : typeof workers.requestId === 'string'
+        ? workers.requestId
+        : null;
+  const cpuTimeMs =
+    typeof workers.cpuTimeMs === 'number' && Number.isFinite(workers.cpuTimeMs) ? workers.cpuTimeMs : null;
+  const wallTimeMs =
+    typeof workers.wallTimeMs === 'number' && Number.isFinite(workers.wallTimeMs) ? workers.wallTimeMs : null;
+
+  // Determine level resiliently across console logs, exceptions, and HTTP invocations
+  const rawLevel = String(meta.level || raw.level || '').toLowerCase();
+  const isFailureOutcome = Boolean(outcome && outcome !== 'ok');
+  let level: 'error' | 'warn' | 'info' | 'debug' = 'info';
+  if (
+    rawLevel === 'error' ||
+    rawLevel === 'fatal' ||
+    isFailureOutcome ||
+    (responseStatus !== null && responseStatus >= 500)
+  ) {
+    level = 'error';
+  } else if (rawLevel === 'warn' || rawLevel === 'warning' || (responseStatus !== null && responseStatus >= 400)) {
+    level = 'warn';
+  } else if (rawLevel === 'debug' || rawLevel === 'trace') {
+    level = 'debug';
+  }
+
+  // Extract most informative message
+  let message = '';
+  if (typeof meta.message === 'string' && meta.message.trim()) {
+    message = meta.message.trim();
+  } else if (typeof meta.error === 'string' && meta.error.trim()) {
+    message = meta.error.trim();
+  } else if (Array.isArray(workers.exceptions) && workers.exceptions.length > 0) {
+    const ex = asRecord(workers.exceptions[0]);
+    const exName = typeof ex.name === 'string' ? ex.name : '';
+    const exMsg = typeof ex.message === 'string' ? ex.message : '';
+    message = [exName, exMsg].filter(Boolean).join(': ');
+  } else if (typeof raw.message === 'string' && raw.message.trim()) {
+    message = raw.message.trim();
+  } else if (requestMethod && requestUrl) {
+    let pathDisplay = requestUrl;
+    try {
+      const u = new URL(requestUrl);
+      pathDisplay = `${u.pathname}${u.search}`;
+    } catch {
+      // keep raw URL
+    }
+    message = `${requestMethod} ${pathDisplay}${responseStatus !== null ? ` → ${responseStatus}` : ''}${
+      isFailureOutcome ? ` (${outcome})` : ''
+    }`;
+  } else if (isFailureOutcome) {
+    message = `Worker ${outcome}${eventType ? ` (${eventType})` : ''}`;
+  } else {
+    message = `${eventType || 'event'} (${scriptName})`;
+  }
+
+  const id = String(meta.id || raw.id || `${scriptName}-${tsMs}-${requestId || Math.random().toString(36).slice(2, 8)}`);
+
+  return {
+    id,
+    timestamp: new Date(tsMs).toISOString(),
+    timestamp_ms: tsMs,
+    script_name: scriptName,
+    level,
+    outcome,
+    event_type: eventType,
+    message: message.slice(0, 1000),
+    request_method: requestMethod,
+    request_url: requestUrl ? requestUrl.slice(0, 500) : null,
+    response_status: responseStatus,
+    request_id: requestId,
+    cpu_time_ms: cpuTimeMs,
+    wall_time_ms: wallTimeMs,
+    details: raw,
+  };
+}
+
 export interface AccountScanResult {
   workers: CfWorkerScript[];
   pagesProjects: CfPagesProject[];
@@ -194,6 +350,121 @@ export class CloudflareClient {
       items.push(...pageItems);
     }
     return { ok: true, items };
+  }
+
+  private async restPost<T>(
+    path: string,
+    body: unknown
+  ): Promise<{ ok: boolean; status: number; data?: CfApiEnvelope<T>; error?: string }> {
+    try {
+      const res = await this.fetchFn(`${CF_API_BASE}${path}`, {
+        method: 'POST',
+        headers: this.authHeaders(),
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      let parsed: CfApiEnvelope<T> | undefined;
+      try {
+        parsed = JSON.parse(text) as CfApiEnvelope<T>;
+      } catch {
+        return { ok: false, status: res.status, error: `HTTP ${res.status}: non-JSON response` };
+      }
+
+      if (!res.ok || !parsed.success) {
+        const msg =
+          parsed.errors?.map((e) => e.message).filter(Boolean).join('; ') ||
+          `Cloudflare API returned HTTP ${res.status}`;
+        return { ok: false, status: res.status, data: parsed, error: msg };
+      }
+
+      return { ok: true, status: res.status, data: parsed };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : 'network error contacting Cloudflare API',
+      };
+    }
+  }
+
+  /**
+   * Queries Cloudflare Workers Observability Telemetry API (pull-only live logs & exceptions).
+   */
+  async queryObservabilityLogs(
+    cfAccountId: string,
+    opts: ObservabilityLogQuery
+  ): Promise<ObservabilityQueryResult> {
+    const filters: ObservabilityFilter[] = [];
+    if (opts.scriptName) {
+      filters.push({
+        key: '$metadata.service',
+        operation: 'eq',
+        type: 'string',
+        value: opts.scriptName,
+      });
+    }
+    if (opts.filters?.length) {
+      filters.push(...opts.filters);
+    }
+
+    const limit = Math.min(Math.max(1, Math.round(opts.limit ?? 100)), 250);
+    const parameters: Record<string, unknown> = {
+      datasets: ['cloudflare-workers'],
+      filterCombination: opts.filterCombination ?? 'and',
+      filters,
+      limit,
+    };
+    if (opts.search && opts.search.trim()) {
+      parameters.needle = {
+        value: opts.search.trim().slice(0, 200),
+        isRegex: false,
+        matchCase: false,
+      };
+    }
+
+    const payload = {
+      queryId: `datapup-${Date.now()}`,
+      view: 'events',
+      timeframe: {
+        from: Math.max(0, Math.floor(opts.fromMs)),
+        to: Math.max(0, Math.floor(opts.toMs)),
+      },
+      limit,
+      parameters,
+    };
+
+    const res = await this.restPost<{ events?: { events?: unknown[] } | unknown[] }>(
+      `/accounts/${encodeURIComponent(cfAccountId)}/workers/observability/telemetry/query`,
+      payload
+    );
+
+    if (!res.ok) {
+      const isPerm =
+        res.status === 401 ||
+        res.status === 403 ||
+        /permission|unauthorized|forbidden|authentication/i.test(res.error || '');
+      return {
+        ok: false,
+        events: [],
+        permissionMissing: isPerm,
+        status: res.status,
+        error: res.error || 'Workers Observability query failed',
+      };
+    }
+
+    const rawResult = res.data?.result;
+    const rawEvents = Array.isArray(rawResult?.events)
+      ? rawResult.events
+      : Array.isArray((rawResult?.events as { events?: unknown[] } | undefined)?.events)
+        ? (rawResult!.events as { events: unknown[] }).events
+        : [];
+
+    const events = rawEvents
+      .map((item) => normalizeObservabilityEvent(item))
+      .filter((item): item is NormalizedLogEvent => item !== null)
+      .sort((a, b) => b.timestamp_ms - a.timestamp_ms);
+
+    return { ok: true, events, status: res.status };
   }
 
   async verifyToken(): Promise<TokenVerifyResult> {

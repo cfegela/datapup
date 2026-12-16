@@ -10,12 +10,20 @@ import {
   requireOrganization,
   requireRole,
 } from '../middleware/auth';
+import { rateLimit } from '../middleware/rateLimit';
 import { buildApplicationDashboard, parseTimeframe } from '../services/dashboards';
+import {
+  fetchApplicationLiveLogs,
+  parseLogLevel,
+  parseLogTimeframe,
+} from '../services/logs';
 import type { AppContext } from '../types';
 import { isValidUUID, nowIso } from '../utils/validation';
 
 export const applicationRoutes = new Hono<AppContext>();
 applicationRoutes.use('*', authenticate, requireOrganization);
+
+const liveLogsLimit = rateLimit({ limit: 60, windowMs: 5 * 60 * 1000 });
 
 applicationRoutes.get('/', async (c) => {
   const orgId = organizationIdOf(c.get('user'));
@@ -114,6 +122,26 @@ applicationRoutes.get('/:id/dashboard', async (c) => {
   const dashboard = await buildApplicationDashboard(c.env.DB, orgId, id, timeframe);
   if (!dashboard) return c.json({ error: 'application not found' }, 404);
   return c.json(dashboard, 200);
+});
+
+applicationRoutes.get('/:id/logs', liveLogsLimit, async (c) => {
+  const id = c.req.param('id');
+  if (!isValidUUID(id)) return c.json({ error: 'invalid application ID' }, 400);
+  const orgId = organizationIdOf(c.get('user'));
+  const timeframe = parseLogTimeframe(c.req.query('timeframe'));
+  const level = parseLogLevel(c.req.query('level'));
+  const search = (c.req.query('search') || '').trim().slice(0, 200);
+  const rawLimit = Number(c.req.query('limit') ?? 100);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(10, Math.round(rawLimit)), 200) : 100;
+
+  const result = await fetchApplicationLiveLogs(c.env.DB, c.env, orgId, id, {
+    timeframe,
+    level,
+    search: search || undefined,
+    limit,
+  });
+  if (!result) return c.json({ error: 'application not found' }, 404);
+  return c.json(result, 200);
 });
 
 applicationRoutes.get('/:id/resources', async (c) => {
