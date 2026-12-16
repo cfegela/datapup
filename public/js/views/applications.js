@@ -14,9 +14,6 @@ export async function applicationsListView() {
                     <h1 class="page-title">Applications</h1>
                     <p class="page-subtitle">Auto-discovered Cloudflare Workers and bound infrastructure across your organization</p>
                 </div>
-                <div class="actions">
-                    ${isAdmin ? '<a href="/accounts/new" class="btn btn-primary">Link Cloudflare Account</a>' : ''}
-                </div>
             </div>
             <div id="apps-summary"></div>
             <div id="apps-filters" class="filter-bar"></div>
