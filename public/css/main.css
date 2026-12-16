@@ -838,6 +838,84 @@ tr:hover {
     margin: 0.5rem 0 0 1.25rem;
 }
 
+.ai-summary-card {
+    background: white;
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--primary);
+    border-radius: 0.5rem;
+    box-shadow: var(--shadow);
+    padding: 1.1rem 1.25rem;
+    margin-bottom: 1.5rem;
+}
+
+.ai-summary-card.status-healthy {
+    border-left-color: var(--success);
+}
+
+.ai-summary-card.status-warning {
+    border-left-color: var(--warning);
+}
+
+.ai-summary-card.status-degraded {
+    border-left-color: var(--danger);
+}
+
+.ai-summary-card.status-idle {
+    border-left-color: var(--text-secondary);
+}
+
+.ai-summary-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.6rem;
+}
+
+.ai-summary-title {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.ai-summary-headline {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 0.35rem;
+}
+
+.ai-summary-body {
+    font-size: 0.875rem;
+    color: var(--text-secondary);
+    line-height: 1.5;
+    margin: 0 0 0.75rem 0;
+}
+
+.ai-summary-insights {
+    margin: 0;
+    padding-left: 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.84rem;
+    color: var(--text-primary);
+    line-height: 1.45;
+}
+
+.ai-summary-meta {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+}
+
 .accounts-table th:nth-child(2),
 .accounts-table th:nth-child(3),
 .accounts-table td[data-label="Token Status"],

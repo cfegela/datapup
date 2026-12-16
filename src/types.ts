@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
   ASSETS?: Fetcher;
+  AI?: Ai;
   ENVIRONMENT: string;
   JWT_ACCESS_SECRET: string;
   JWT_ACCESS_EXPIRY_MIN?: string;

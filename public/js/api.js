@@ -148,6 +148,12 @@ class APIClient {
         return this.request(`/applications/${id}/dashboard?timeframe=${encodeURIComponent(timeframe)}`);
     }
 
+    async getApplicationAiSummary(id, timeframe = '1h', refresh = false) {
+        const qs = new URLSearchParams({ timeframe });
+        if (refresh) qs.set('refresh', 'true');
+        return this.request(`/applications/${id}/ai-summary?${qs}`);
+    }
+
     async getApplicationLogs(id, params = {}) {
         const qs = new URLSearchParams();
         if (params.timeframe) qs.set('timeframe', params.timeframe);

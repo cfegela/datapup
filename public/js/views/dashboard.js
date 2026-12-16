@@ -77,7 +77,73 @@ export async function applicationDashboardView(params) {
     let activeTab = 'overview';
     let logLevel = 'all';
     let logSearch = '';
+    let renderSeq = 0;
     const isAdmin = auth.isOrgAdmin();
+
+    function aiStatusBadge(status) {
+        if (status === 'degraded') return '<span class="badge badge-danger">Degraded</span>';
+        if (status === 'warning') return '<span class="badge badge-warning">Warning</span>';
+        if (status === 'idle') return '<span class="badge badge-closed">Idle</span>';
+        return '<span class="badge badge-success">Healthy</span>';
+    }
+
+    async function loadAiSummary(summaryRoot, seq, forceRefresh = false) {
+        if (!summaryRoot) return;
+        summaryRoot.innerHTML = `
+            <div class="ai-summary-card">
+                <div class="ai-summary-header">
+                    <div class="ai-summary-title">AI Telemetry Summary</div>
+                    <span class="ai-summary-meta">Analyzing ${escapeHtml(timeframe)} metrics...</span>
+                </div>
+                <p class="ai-summary-body" style="margin-bottom: 0;">Generating plain-English interpretation of current traffic, latency, database, and error telemetry...</p>
+            </div>
+        `;
+        try {
+            const ai = await api.getApplicationAiSummary(appId, timeframe, forceRefresh);
+            if (seq !== renderSeq) return; // stale response after timeframe/tab change
+            const insights = Array.isArray(ai.insights) ? ai.insights : [];
+            summaryRoot.innerHTML = `
+                <div class="ai-summary-card status-${escapeHtml(ai.status || 'healthy')}">
+                    <div class="ai-summary-header">
+                        <div class="ai-summary-title">
+                            <span>AI Telemetry Summary</span>
+                            ${aiStatusBadge(ai.status)}
+                        </div>
+                        <div class="ai-summary-meta">
+                            <span>Updated ${formatRelativeTime(ai.generated_at)}${ai.cached ? ' (cached)' : ''}</span>
+                            <button type="button" class="btn btn-secondary btn-sm" id="ai-refresh-btn">Regenerate</button>
+                        </div>
+                    </div>
+                    <div class="ai-summary-headline">${escapeHtml(ai.headline || '')}</div>
+                    <p class="ai-summary-body">${escapeHtml(ai.summary || '')}</p>
+                    ${insights.length > 0 ? `
+                        <ul class="ai-summary-insights">
+                            ${insights.map(item => `<li>${escapeHtml(item)}</li>`).join('')}
+                        </ul>
+                    ` : ''}
+                </div>
+            `;
+            const refreshBtn = summaryRoot.querySelector('#ai-refresh-btn');
+            if (refreshBtn) {
+                refreshBtn.addEventListener('click', () => loadAiSummary(summaryRoot, seq, true));
+            }
+        } catch (err) {
+            if (seq !== renderSeq) return;
+            summaryRoot.innerHTML = `
+                <div class="ai-summary-card">
+                    <div class="ai-summary-header">
+                        <div class="ai-summary-title">AI Telemetry Summary</div>
+                        <button type="button" class="btn btn-secondary btn-sm" id="ai-retry-btn">Retry</button>
+                    </div>
+                    <p class="ai-summary-body" style="margin-bottom: 0; color: var(--text-secondary);">Unable to generate AI summary right now: ${escapeHtml(err.message)}</p>
+                </div>
+            `;
+            const retryBtn = summaryRoot.querySelector('#ai-retry-btn');
+            if (retryBtn) {
+                retryBtn.addEventListener('click', () => loadAiSummary(summaryRoot, seq, true));
+            }
+        }
+    }
 
     function levelBadgeClass(level, outcome) {
         if (outcome && outcome !== 'ok') return 'badge-danger';
@@ -263,6 +329,7 @@ export async function applicationDashboardView(params) {
     }
 
     async function render() {
+        const mySeq = ++renderSeq;
         destroyCharts();
         container.innerHTML = '<div class="loading">Loading application telemetry...</div>';
 
@@ -355,6 +422,9 @@ export async function applicationDashboardView(params) {
                             <div class="kpi-sub"><a href="/alerts" style="color: var(--primary); text-decoration: none;">Inspect alerts &rarr;</a></div>
                         </div>
                     </div>
+
+                    <!-- AI Telemetry Summary (Async Non-Blocking) -->
+                    <div id="ai-summary-root"></div>
 
                     <!-- Row 1: Core Application Health & Edge Traffic (Always Rendered) -->
                     <section class="dashboard-row" id="panel-core">
@@ -682,6 +752,9 @@ export async function applicationDashboardView(params) {
                 if (logsRoot) await renderLogsPanel(logsRoot);
             } else {
                 renderAllCharts(dash);
+                const summaryRoot = container.querySelector('#ai-summary-root');
+                // Load AI interpretation asynchronously so charts render immediately
+                void loadAiSummary(summaryRoot, mySeq, false);
             }
         } catch (error) {
             container.innerHTML = `

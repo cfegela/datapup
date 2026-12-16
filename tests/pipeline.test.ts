@@ -5,6 +5,7 @@ import { CloudflareClient, setCloudflareFetch } from '../src/cloudflare/client';
 import { applyAbrScaling, clampWindowToLimits } from '../src/cloudflare/graphql';
 import { encryptSecret } from '../src/crypto/tokenCrypto';
 import { mapCloudflareAccountWithSecret } from '../src/db/mappers';
+import { generateDashboardAiSummary, parseAiSummaryResponse } from '../src/services/aiSummary';
 import { dispatchWebhook, evaluateAccountAlerts } from '../src/services/alerts';
 import { buildApplicationDashboard } from '../src/services/dashboards';
 import {
@@ -1129,5 +1130,128 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     const permSync = await syncAccountErrorGroups(env.DB, env, account, { fetchFn: forbiddenFetch, nowSec });
     expect(permSync.permission_missing).toBe(true);
     expect(permSync.groups_written).toBe(0);
+  });
+
+  it('generates, parses, caches, and falls back cleanly for dashboard AI telemetry summaries', async () => {
+    const { orgId, account } = await setupOrgAndAccount();
+    const nowSec = Math.floor(Date.now() / 1000 / 60) * 60;
+    const nowIsoStr = new Date(nowSec * 1000).toISOString();
+    const appId = crypto.randomUUID();
+
+    await env.DB.prepare(
+      `INSERT INTO applications (id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket, status, last_seen_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'ai-dash-app', 'ai-dash-app', 0, 'active', ?, ?, ?)`
+    )
+      .bind(appId, orgId, account.id, nowIsoStr, nowIsoStr, nowIsoStr)
+      .run();
+
+    await upsertMetricPoints(env.DB, [
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'worker',
+        resource_id: 'ai-dash-app',
+        metric_name: 'requests',
+        bucket_ts: nowSec,
+        metric_value: 500,
+        tags_json: null,
+      },
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'worker',
+        resource_id: 'ai-dash-app',
+        metric_name: 'errors',
+        bucket_ts: nowSec,
+        metric_value: 2,
+        tags_json: null,
+      },
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'worker',
+        resource_id: 'ai-dash-app',
+        metric_name: 'cpu_time_p99',
+        bucket_ts: nowSec,
+        metric_value: 6.4,
+        tags_json: null,
+      },
+      {
+        organization_id: orgId,
+        cf_account_record_id: account.id,
+        account_id: CF_ACCOUNT_ID,
+        app_id: appId,
+        resource_type: 'worker',
+        resource_id: 'ai-dash-app',
+        metric_name: 'wall_time_p99',
+        bucket_ts: nowSec,
+        metric_value: 45.0,
+        tags_json: null,
+      },
+    ]);
+
+    // 1. Parser handles fenced JSON and rejects invalid payloads
+    const parsed = parseAiSummaryResponse(
+      '```json\n{"status":"healthy","headline":"Running smoothly","summary":"Low error rate.","insights":["CPU is fast."]}\n```'
+    );
+    expect(parsed).toEqual({
+      status: 'healthy',
+      headline: 'Running smoothly',
+      summary: 'Low error rate.',
+      insights: ['CPU is fast.'],
+    });
+    expect(parseAiSummaryResponse('not json')).toBeNull();
+
+    // 2. Mock Workers AI binding -> calls AI once, caches on second call, refreshes on force:true
+    let aiCalls = 0;
+    const mockEnv = {
+      ...env,
+      AI: {
+        run: async () => {
+          aiCalls++;
+          return {
+            response: JSON.stringify({
+              status: 'healthy',
+              headline: 'ai-dash-app is healthy with 0.4% error rate',
+              summary: 'The Worker handled 500 requests in the last hour with fast 6.4 ms P99 CPU time.',
+              insights: [
+                'Wall time (45 ms) is higher than CPU time (6.4 ms), indicating I/O wait rather than compute bottlenecks.',
+                'Error rate of 0.40% is well within normal thresholds.',
+              ],
+            }),
+          };
+        },
+      } as unknown as Ai,
+    };
+
+    const res1 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', { nowSec });
+    expect(res1?.source).toBe('workers_ai');
+    expect(res1?.cached).toBe(false);
+    expect(res1?.status).toBe('healthy');
+    expect(aiCalls).toBe(1);
+
+    const res2 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', { nowSec: nowSec + 30 });
+    expect(res2?.cached).toBe(true);
+    expect(aiCalls).toBe(1);
+
+    const res3 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', {
+      force: true,
+      nowSec: nowSec + 30,
+    });
+    expect(res3?.cached).toBe(false);
+    expect(aiCalls).toBe(2);
+
+    // 3. Fallback summary works cleanly when AI binding is absent
+    const fallbackEnv = { ...env, AI: undefined };
+    const fb = await generateDashboardAiSummary(env.DB, fallbackEnv, orgId, appId, '6h', { nowSec });
+    expect(fb?.source).toBe('fallback');
+    expect(fb?.insights.length).toBeGreaterThan(0);
+    expect(fb?.summary).toContain('ai-dash-app');
   });
 });

@@ -10,6 +10,9 @@
   "observability": {
     "enabled": true
   },
+  "ai": {
+    "binding": "AI"
+  },
   "triggers": {
     "crons": [
       "*/1 * * * *",

@@ -11,6 +11,7 @@ import {
   requireRole,
 } from '../middleware/auth';
 import { rateLimit } from '../middleware/rateLimit';
+import { generateDashboardAiSummary } from '../services/aiSummary';
 import { buildApplicationDashboard, parseTimeframe } from '../services/dashboards';
 import {
   fetchApplicationLiveLogs,
@@ -24,6 +25,7 @@ export const applicationRoutes = new Hono<AppContext>();
 applicationRoutes.use('*', authenticate, requireOrganization);
 
 const liveLogsLimit = rateLimit({ limit: 60, windowMs: 5 * 60 * 1000 });
+const aiSummaryLimit = rateLimit({ limit: 30, windowMs: 5 * 60 * 1000 });
 
 applicationRoutes.get('/', async (c) => {
   const orgId = organizationIdOf(c.get('user'));
@@ -122,6 +124,18 @@ applicationRoutes.get('/:id/dashboard', async (c) => {
   const dashboard = await buildApplicationDashboard(c.env.DB, orgId, id, timeframe);
   if (!dashboard) return c.json({ error: 'application not found' }, 404);
   return c.json(dashboard, 200);
+});
+
+applicationRoutes.get('/:id/ai-summary', aiSummaryLimit, async (c) => {
+  const id = c.req.param('id');
+  if (!isValidUUID(id)) return c.json({ error: 'invalid application ID' }, 400);
+  const orgId = organizationIdOf(c.get('user'));
+  const timeframe = parseTimeframe(c.req.query('timeframe'));
+  const force = c.req.query('refresh') === 'true';
+
+  const summary = await generateDashboardAiSummary(c.env.DB, c.env, orgId, id, timeframe, { force });
+  if (!summary) return c.json({ error: 'application not found' }, 404);
+  return c.json(summary, 200);
 });
 
 applicationRoutes.get('/:id/logs', liveLogsLimit, async (c) => {
