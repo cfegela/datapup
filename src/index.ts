@@ -77,10 +77,10 @@ app.all('*', async (c) => {
 export default {
   fetch: app.fetch,
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    // Temporary synthetic test error every 5 minutes for verifying Live Workers Logs & error grouping.
-    if (controller.cron === '*/1 * * * *' && Math.floor(controller.scheduledTime / 60_000) % 5 === 0) {
+    // Temporary synthetic test error every 15 minutes for verifying Live Workers Logs.
+    if (controller.cron === '*/15 * * * *') {
       console.error(
-        `[datapup-test-error] Synthetic 5-minute test error for Live Logs verification (run ${crypto.randomUUID()})`
+        `[datapup-test-error] Synthetic 15-minute test error for Live Logs verification (run ${crypto.randomUUID()})`
       );
     }
     ctx.waitUntil(runScheduledTasks(controller.cron, env, evaluateAccountAlerts));
