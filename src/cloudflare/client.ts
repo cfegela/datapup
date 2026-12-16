@@ -150,6 +150,24 @@ function asRecord(v: unknown): Record<string, unknown> {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 export function normalizeObservabilityEvent(rawInput: unknown): NormalizedLogEvent | null {
   const raw = asRecord(rawInput);
   if (Object.keys(raw).length === 0) return null;
@@ -559,24 +577,21 @@ export class CloudflareClient {
     if (!res.ok) return { ok: false, scripts: [], error: res.error };
 
     const scripts = Array.isArray(res.data?.result) ? res.data!.result : [];
-    const enriched: CfWorkerScript[] = [];
-
-    for (const script of scripts) {
+    const enriched = await mapWithConcurrency(scripts, 5, async (script) => {
       if (Array.isArray(script.bindings)) {
-        enriched.push(script);
-        continue;
+        return script;
       }
       // Best-effort fetch of script settings to inspect D1/R2/DO/AI bindings.
       const settingsRes = await this.restGet<{ bindings?: CfWorkerBinding[] }>(
         `/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts/${encodeURIComponent(script.id)}/settings`
       );
-      enriched.push({
+      return {
         ...script,
         bindings: settingsRes.ok && Array.isArray(settingsRes.data?.result?.bindings)
           ? settingsRes.data!.result!.bindings
           : [],
-      });
-    }
+      };
+    });
 
     return { ok: true, scripts: enriched };
   }
@@ -690,8 +705,12 @@ export class CloudflareClient {
     const customDomainsByScript: Record<string, string[]> = {};
     const zoneIdsByScript: Record<string, string[]> = {};
 
-    for (const zone of zonesRes.zones) {
-      const routeRes = await this.listZoneRoutes(zone.id);
+    const zoneRouteResults = await mapWithConcurrency(zonesRes.zones, 5, async (zone) => ({
+      zoneId: zone.id,
+      routeRes: await this.listZoneRoutes(zone.id),
+    }));
+
+    for (const { zoneId, routeRes } of zoneRouteResults) {
       if (!routeRes.ok) continue;
       for (const route of routeRes.routes) {
         if (!route.script) continue;
@@ -700,8 +719,8 @@ export class CloudflareClient {
           routesByScript[route.script].push(route.pattern);
         }
         if (!zoneIdsByScript[route.script]) zoneIdsByScript[route.script] = [];
-        if (!zoneIdsByScript[route.script].includes(zone.id)) {
-          zoneIdsByScript[route.script].push(zone.id);
+        if (!zoneIdsByScript[route.script].includes(zoneId)) {
+          zoneIdsByScript[route.script].push(zoneId);
         }
       }
     }
