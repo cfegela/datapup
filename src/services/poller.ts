@@ -67,6 +67,7 @@ interface TopologyLookup {
   hasAI: boolean;
   sharedAppId: string | null;
   aiAppIds: string[];
+  doAppIds: string[];
   nonSharedAppIds: string[];
 }
 
@@ -104,6 +105,7 @@ async function loadTopologyLookup(
   const appIdByResource = new Map<string, string>();
   const zoneIds: string[] = [];
   const aiAppIds: string[] = [];
+  const doAppIds: string[] = [];
   let hasD1 = false;
   let hasR2 = false;
   let hasDO = false;
@@ -114,6 +116,9 @@ async function loadTopologyLookup(
       appIdByResource.set(`${r.resource_type}::${r.resource_id}`, r.app_id);
       if (r.resource_type === 'ai' && !aiAppIds.includes(r.app_id)) {
         aiAppIds.push(r.app_id);
+      }
+      if (r.resource_type === 'durable_object' && !doAppIds.includes(r.app_id)) {
+        doAppIds.push(r.app_id);
       }
     }
     if (r.resource_type === 'zone') zoneIds.push(r.resource_id);
@@ -133,6 +138,7 @@ async function loadTopologyLookup(
     hasAI,
     sharedAppId,
     aiAppIds,
+    doAppIds,
     nonSharedAppIds,
   };
 }
@@ -237,9 +243,9 @@ interface SlowAccountPayload {
   d1QueriesAdaptiveGroups?: Array<{
     dimensions?: { databaseId?: string; query?: string };
     count?: number;
-    sum?: { rowsRead?: number; rowsWritten?: number };
-    avg?: { durationMs?: number; queryBatchTimeMs?: number };
-    max?: { durationMs?: number; queryBatchTimeMs?: number };
+    sum?: { queryDurationMs?: number; rowsRead?: number; rowsWritten?: number };
+    avg?: { queryDurationMs?: number; durationMs?: number; queryBatchTimeMs?: number };
+    max?: { queryDurationMs?: number; durationMs?: number; queryBatchTimeMs?: number };
   }>;
   r2OperationsAdaptiveGroups?: Array<{
     dimensions?: { bucketName?: string; actionType?: string; datetimeFifteenMinutes?: string };
@@ -251,7 +257,7 @@ interface SlowAccountPayload {
   }>;
   r2BandwidthUsageAdaptiveGroups?: Array<{
     dimensions?: { bucketName?: string; datetimeFifteenMinutes?: string };
-    sum?: { uploadBytes?: number; downloadBytes?: number; ingressBytes?: number; egressBytes?: number };
+    sum?: { bytesUpload?: number; bytesDownload?: number; uploadBytes?: number; downloadBytes?: number; ingressBytes?: number; egressBytes?: number };
   }>;
   durableObjectsStorageGroups?: Array<{
     dimensions?: { namespaceId?: string; date?: string };
@@ -709,8 +715,8 @@ export async function runSlowPoll(
     if (!dbId || !queryText) continue;
     const appId = topo.appIdByResource.get(`d1::${dbId}`) || fallbackAppId;
     const queryHash = await hashQuery(queryText);
-    const avgMs = row.avg?.queryBatchTimeMs ?? row.avg?.durationMs ?? 0;
-    const maxMs = row.max?.queryBatchTimeMs ?? row.max?.durationMs ?? 0;
+    const avgMs = row.avg?.queryDurationMs ?? row.avg?.queryBatchTimeMs ?? row.avg?.durationMs ?? 0;
+    const maxMs = row.max?.queryDurationMs ?? row.max?.queryBatchTimeMs ?? row.max?.durationMs ?? avgMs;
     slowQueryStmts.push(
       db
         .prepare(
@@ -794,8 +800,8 @@ export async function runSlowPoll(
     if (!bucket) continue;
     const ts = toBucketTs(row.dimensions?.datetimeFifteenMinutes, 900, bucketTs);
     const appId = topo.appIdByResource.get(`r2::${bucket}`) || fallbackAppId;
-    const ingress = row.sum?.uploadBytes ?? row.sum?.ingressBytes;
-    const egress = row.sum?.downloadBytes ?? row.sum?.egressBytes;
+    const ingress = row.sum?.bytesUpload ?? row.sum?.uploadBytes ?? row.sum?.ingressBytes;
+    const egress = row.sum?.bytesDownload ?? row.sum?.downloadBytes ?? row.sum?.egressBytes;
     if (ingress !== undefined) {
       pushPoint(appId, 'r2', bucket, 'r2_ingress_bytes', ts, Number(ingress));
     }
@@ -804,11 +810,14 @@ export async function runSlowPoll(
     }
   }
 
-  // Durable Objects persistent storage
+  // Durable Objects persistent storage (account-level rollup when namespaceId isn't present)
+  const defaultDoAppId = topo.doAppIds.length === 1 ? topo.doAppIds[0] : fallbackAppId;
   for (const row of acctData.durableObjectsStorageGroups || []) {
-    const nsId = row.dimensions?.namespaceId;
-    if (!nsId || row.max?.storedBytes === undefined) continue;
-    const appId = topo.appIdByResource.get(`durable_object::${nsId}`) || fallbackAppId;
+    if (row.max?.storedBytes === undefined) continue;
+    const nsId = row.dimensions?.namespaceId || 'do:account';
+    const appId = row.dimensions?.namespaceId
+      ? topo.appIdByResource.get(`durable_object::${nsId}`) || defaultDoAppId
+      : defaultDoAppId;
     pushPoint(appId, 'durable_object', nsId, 'do_stored_bytes', bucketTs, Number(row.max.storedBytes));
   }
 

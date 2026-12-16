@@ -255,7 +255,7 @@ export const SLOW_FRAGMENTS = {
       d1QueriesAdaptiveGroups(
         limit: 100
         orderBy: [sum_rowsRead_DESC]
-        filter: { datetimeMinute_geq: $start, datetimeMinute_lt: $end }
+        filter: { datetimeHour_geq: $start, datetimeHour_leq: $end }
       ) {
         dimensions {
           databaseId
@@ -263,14 +263,12 @@ export const SLOW_FRAGMENTS = {
         }
         count
         sum {
+          queryDurationMs
           rowsRead
           rowsWritten
         }
         avg {
-          queryBatchTimeMs
-        }
-        max {
-          queryBatchTimeMs
+          queryDurationMs
         }
       }`,
   r2Ops: `
@@ -311,8 +309,8 @@ export const SLOW_FRAGMENTS = {
           datetimeFifteenMinutes
         }
         sum {
-          uploadBytes
-          downloadBytes
+          bytesUpload
+          bytesDownload
         }
       }`,
   doStorage: `
@@ -321,7 +319,6 @@ export const SLOW_FRAGMENTS = {
         filter: { date_geq: $startDate, date_leq: $endDate }
       ) {
         dimensions {
-          namespaceId
           date
         }
         max {
