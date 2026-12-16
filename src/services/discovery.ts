@@ -615,49 +615,9 @@ export async function runAccountDiscovery(
       targetScript = pagesScriptByZoneName.get(zoneLower)!;
       confidence = 'high';
     } else if (attachedScripts.length === 0) {
-      // Standalone Cloudflare Zone (no Worker/Pages attached): promote to its own Application
-      // so domain-level sites (like highpeaksaudio.com) get a dedicated dashboard instead of Shared Infrastructure.
-      const zoneKey = `zone:${zone.id}`;
-      activeScripts.add(zoneKey);
-      const existingAppId = appIdByScript.get(zoneKey);
-      const appId = existingAppId || crypto.randomUUID();
-      appIdByScript.set(zoneKey, appId);
-
-      if (existingAppId) {
-        statements.push(
-          db
-            .prepare(
-              `UPDATE applications
-               SET name = ?, status = 'active', custom_domains_json = ?, last_seen_at = ?, updated_at = ?
-               WHERE id = ?`
-            )
-            .bind(zone.name, JSON.stringify([zone.name]), now, now, appId)
-        );
-      } else {
-        statements.push(
-          db
-            .prepare(
-              `INSERT INTO applications (
-                 id, organization_id, cf_account_record_id, name, script_name, is_shared_bucket,
-                 status, routes_json, custom_domains_json, last_seen_at, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, 0, 'active', '[]', ?, ?, ?, ?)`
-            )
-            .bind(
-              appId,
-              account.organization_id,
-              account.id,
-              zone.name,
-              zoneKey,
-              JSON.stringify([zone.name]),
-              now,
-              now,
-              now
-            )
-        );
-      }
-
-      targetScript = zoneKey;
-      confidence = 'high';
+      // Unused / parked DNS zone with no Worker or Pages project attached: skip discovery
+      // so parked domains don't create bogus apps or an empty Shared Infrastructure bucket.
+      continue;
     }
 
     pendingResources.push({

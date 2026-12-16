@@ -236,9 +236,9 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       return mockJson({ success: false, errors: [{ message: `unmocked ${url}` }] }, 404);
     };
 
-    // Phase 1 discovery
+    // Phase 1 discovery: unused zone-hpa (no Worker/Pages attached) is ignored
     const summary1 = await runAccountDiscovery(env.DB, env, account, mockFetch);
-    expect(summary1.applications_active).toBe(4); // api-gateway, worker-temp, zone:zone-hpa, __shared__
+    expect(summary1.applications_active).toBe(3); // api-gateway, worker-temp, __shared__
     expect(summary1.warnings).toHaveLength(0);
 
     const apps1 = await env.DB.prepare(
@@ -249,10 +249,9 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
 
     const apiGatewayApp = apps1.results.find((a) => a.script_name === 'api-gateway')!;
     const sharedApp = apps1.results.find((a) => a.script_name === SHARED_BUCKET_SCRIPT)!;
-    const hpaApp = apps1.results.find((a) => a.script_name === 'zone:zone-hpa')!;
     expect(apiGatewayApp).toBeDefined();
     expect(sharedApp).toBeDefined();
-    expect(hpaApp).toMatchObject({ name: 'highpeaksaudio.com', is_shared_bucket: 0 });
+    expect(apps1.results.find((a) => a.name === 'highpeaksaudio.com')).toBeUndefined();
 
     const resources = await env.DB.prepare(
       `SELECT resource_type, resource_id, app_id, match_confidence FROM discovered_resources WHERE cf_account_record_id = ?`
