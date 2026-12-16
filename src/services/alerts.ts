@@ -216,25 +216,26 @@ async function evaluateSingleRule(
     }
   } else if (rule.rule_key === 'd1_storage_warning') {
     const tierLimit = Number(rule.config.tier_limit_bytes ?? 10 * 1024 * 1024 * 1024);
-    const outerAppFilter = rule.app_id ? ' AND m.app_id = ?' : '';
+    const drAppFilter = rule.app_id ? ' AND dr.app_id = ?' : '';
     const { results } = await db
       .prepare(
-        `SELECT m.app_id, m.resource_type, m.resource_id, m.metric_name, m.bucket_ts, m.metric_value
-         FROM metric_points m
-         INNER JOIN (
-           SELECT resource_id, MAX(bucket_ts) AS max_ts
-           FROM metric_points
-           WHERE organization_id = ? AND cf_account_record_id = ?${appFilter}
-             AND resource_type = 'd1' AND metric_name = 'database_size_bytes'
-           GROUP BY resource_id
-         ) latest ON latest.resource_id = m.resource_id AND latest.max_ts = m.bucket_ts
-         WHERE m.organization_id = ? AND m.cf_account_record_id = ?${outerAppFilter}
-           AND m.resource_type = 'd1' AND m.metric_name = 'database_size_bytes'`
+        `SELECT dr.app_id, dr.resource_type, dr.resource_id,
+                (SELECT mp.metric_value
+                 FROM metric_points mp
+                 WHERE mp.cf_account_record_id = dr.cf_account_record_id
+                   AND mp.resource_id = dr.resource_id
+                   AND mp.metric_name = 'database_size_bytes'
+                 ORDER BY mp.bucket_ts DESC
+                 LIMIT 1) AS metric_value
+         FROM discovered_resources dr
+         WHERE dr.organization_id = ? AND dr.cf_account_record_id = ?${drAppFilter}
+           AND dr.resource_type = 'd1' AND dr.status = 'active'`
       )
-      .bind(...baseBinds, ...baseBinds)
-      .all<RawMetric>();
+      .bind(...baseBinds)
+      .all<{ app_id: string | null; resource_type: string; resource_id: string; metric_value: number | null }>();
 
     for (const row of results) {
+      if (row.metric_value === null || row.metric_value === undefined) continue;
       const pct = tierLimit > 0 ? Number(((row.metric_value / tierLimit) * 100).toFixed(2)) : 0;
       findings.push({
         appId: row.app_id,
@@ -247,25 +248,26 @@ async function evaluateSingleRule(
       });
     }
   } else if (rule.rule_key === 'r2_storage_threshold') {
-    const outerAppFilter = rule.app_id ? ' AND m.app_id = ?' : '';
+    const drAppFilter = rule.app_id ? ' AND dr.app_id = ?' : '';
     const { results } = await db
       .prepare(
-        `SELECT m.app_id, m.resource_type, m.resource_id, m.metric_name, m.bucket_ts, m.metric_value
-         FROM metric_points m
-         INNER JOIN (
-           SELECT resource_id, MAX(bucket_ts) AS max_ts
-           FROM metric_points
-           WHERE organization_id = ? AND cf_account_record_id = ?${appFilter}
-             AND resource_type = 'r2' AND metric_name = 'r2_payload_bytes'
-           GROUP BY resource_id
-         ) latest ON latest.resource_id = m.resource_id AND latest.max_ts = m.bucket_ts
-         WHERE m.organization_id = ? AND m.cf_account_record_id = ?${outerAppFilter}
-           AND m.resource_type = 'r2' AND m.metric_name = 'r2_payload_bytes'`
+        `SELECT dr.app_id, dr.resource_type, dr.resource_id,
+                (SELECT mp.metric_value
+                 FROM metric_points mp
+                 WHERE mp.cf_account_record_id = dr.cf_account_record_id
+                   AND mp.resource_id = dr.resource_id
+                   AND mp.metric_name = 'r2_payload_bytes'
+                 ORDER BY mp.bucket_ts DESC
+                 LIMIT 1) AS metric_value
+         FROM discovered_resources dr
+         WHERE dr.organization_id = ? AND dr.cf_account_record_id = ?${drAppFilter}
+           AND dr.resource_type = 'r2' AND dr.status = 'active'`
       )
-      .bind(...baseBinds, ...baseBinds)
-      .all<RawMetric>();
+      .bind(...baseBinds)
+      .all<{ app_id: string | null; resource_type: string; resource_id: string; metric_value: number | null }>();
 
     for (const row of results) {
+      if (row.metric_value === null || row.metric_value === undefined) continue;
       findings.push({
         appId: row.app_id,
         resourceType: 'r2',
