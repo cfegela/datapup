@@ -312,10 +312,11 @@ Rules:
 - Be concrete and cite the actual numbers from the snapshot.
 - Explain WHAT the statistics mean (e.g., high wall time vs low CPU time means waiting on D1/network I/O; >250 rows read per D1 query means missing indexes; low cache hit % means uncached dynamic traffic; elevated 404s indicate missing static assets or broken routes).
 - Never invent metrics that are null or absent.
+- Always refer to the application by its exact name from the "application" field — start the headline with "<application name> is ..." (never say "Cloudflare application" or "This application").
 - Output ONLY a valid JSON object (no markdown fences, no extra text) with this exact schema:
 {
   "status": "healthy" | "warning" | "degraded" | "idle",
-  "headline": "Short 1-sentence health verdict (max 120 chars)",
+  "headline": "Short 1-sentence health verdict starting with '<application name> is ...' (max 120 chars)",
   "summary": "2-3 concise plain-English sentences summarizing current health and traffic behavior.",
   "insights": [
     "3 to 4 concise bullet points interpreting the key metrics and recommending next steps if anything looks off."
@@ -402,8 +403,14 @@ export async function generateDashboardAiSummary(
 
       const parsed = parseAiSummaryResponse(rawText);
       if (parsed) {
+        const appName = dash.application.name;
+        const normalizedHeadline = parsed.headline.replace(
+          /^(?:the\s+|this\s+)?(?:cloudflare\s+)?application\s+(is\b)/i,
+          `${appName} $1`
+        );
         result = {
           ...parsed,
+          headline: normalizedHeadline,
           model: AI_SUMMARY_MODEL,
           source: 'workers_ai',
           cached: false,

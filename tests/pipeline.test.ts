@@ -1218,7 +1218,7 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
           return {
             response: JSON.stringify({
               status: 'healthy',
-              headline: 'ai-dash-app is healthy with 0.4% error rate',
+              headline: 'Cloudflare application is healthy with 0.4% error rate',
               summary: 'The Worker handled 500 requests in the last hour with fast 6.4 ms P99 CPU time.',
               insights: [
                 'Wall time (45 ms) is higher than CPU time (6.4 ms), indicating I/O wait rather than compute bottlenecks.',
@@ -1234,6 +1234,7 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     expect(res1?.source).toBe('workers_ai');
     expect(res1?.cached).toBe(false);
     expect(res1?.status).toBe('healthy');
+    expect(res1?.headline).toBe('ai-dash-app is healthy with 0.4% error rate');
     expect(aiCalls).toBe(1);
 
     const res2 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', { nowSec: nowSec + 30 });
