@@ -355,6 +355,41 @@ body:has(.app-modal[open]) {
     min-height: 100px;
 }
 
+.password-field {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+
+.password-field .form-input {
+    padding-right: 2.5rem;
+}
+
+.password-toggle {
+    position: absolute;
+    right: 0.5rem;
+    top: 50%;
+    transform: translateY(-50%);
+    background: none;
+    border: none;
+    padding: 0.25rem;
+    cursor: pointer;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 0.25rem;
+}
+
+.password-toggle:hover {
+    color: var(--text-primary);
+}
+
+.password-toggle:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 1px;
+}
+
 .form-error {
     color: var(--danger);
     font-size: 0.875rem;
@@ -523,35 +558,35 @@ tr:hover {
     display: flex;
     align-items: flex-start;
     justify-content: center;
-    min-height: calc(100vh - 10rem);
     background-color: var(--bg-gray);
-    padding-top: 1.5rem;
+    padding-top: 1rem;
 }
 
 .login-card {
     width: 100%;
-    max-width: 500px;
-    margin: 1rem;
+    max-width: 400px;
+    margin: 0.5rem 1rem;
+    padding: 1.25rem 1.5rem;
 }
 
 .login-header {
     text-align: center;
-    margin-bottom: 1.75rem;
+    margin-bottom: 1.25rem;
 }
 
 .login-title {
-    font-size: 1.75rem;
+    font-size: 1.5rem;
     font-weight: 700;
     color: var(--primary);
-    margin-bottom: 0.5rem;
+    margin-bottom: 0.35rem;
 }
 
 .login-logo {
     width: 100%;
+    max-width: 220px;
     height: auto;
-    max-width: 100%;
     object-fit: contain;
-    margin: 0 auto 1rem;
+    margin: 0 auto 0.5rem;
     display: block;
 }
 

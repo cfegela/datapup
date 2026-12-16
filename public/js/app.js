@@ -2,6 +2,7 @@ import { auth } from './auth.js';
 import { router } from './router.js';
 import { initNavbar } from './components/navbar.js';
 import { openModal } from './components/modal.js';
+import { initPasswordToggles } from './utils/passwordToggle.js';
 import { loginView } from './views/login.js';
 import { registerView } from './views/register.js';
 import { manageView } from './views/manage.js';
@@ -15,6 +16,7 @@ import { forcePasswordChangeView } from './views/settings.js';
 
 async function initApp() {
     initNavbar();
+    initPasswordToggles();
 
     const ORG = { requireAuth: true, requireOrganization: true };
     const ORG_ADMIN = { requireAuth: true, roles: ['org_admin'] };
