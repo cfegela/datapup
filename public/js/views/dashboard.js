@@ -92,7 +92,7 @@ export async function applicationDashboardView(params) {
         summaryRoot.innerHTML = `
             <div class="ai-summary-card">
                 <div class="ai-summary-header">
-                    <div class="ai-summary-title">AI Telemetry Summary</div>
+                    <div class="ai-summary-title">Summary</div>
                     <span class="ai-summary-meta">Analyzing ${escapeHtml(timeframe)} metrics...</span>
                 </div>
                 <p class="ai-summary-body" style="margin-bottom: 0;">Generating plain-English interpretation of current traffic, latency, database, and error telemetry...</p>
@@ -106,7 +106,7 @@ export async function applicationDashboardView(params) {
                 <div class="ai-summary-card status-${escapeHtml(ai.status || 'healthy')}">
                     <div class="ai-summary-header">
                         <div class="ai-summary-title">
-                            <span>AI Telemetry Summary</span>
+                            <span>Summary</span>
                             ${aiStatusBadge(ai.status)}
                         </div>
                         <div class="ai-summary-meta">
@@ -132,7 +132,7 @@ export async function applicationDashboardView(params) {
             summaryRoot.innerHTML = `
                 <div class="ai-summary-card">
                     <div class="ai-summary-header">
-                        <div class="ai-summary-title">AI Telemetry Summary</div>
+                        <div class="ai-summary-title">Summary</div>
                         <button type="button" class="btn btn-secondary btn-sm" id="ai-retry-btn">Retry</button>
                     </div>
                     <p class="ai-summary-body" style="margin-bottom: 0; color: var(--text-secondary);">Unable to generate AI summary right now: ${escapeHtml(err.message)}</p>
@@ -423,7 +423,7 @@ export async function applicationDashboardView(params) {
                         </div>
                     </div>
 
-                    <!-- AI Telemetry Summary (Async Non-Blocking) -->
+                    <!-- Summary (Async Non-Blocking) -->
                     <div id="ai-summary-root"></div>
 
                     <!-- Row 1: Core Application Health & Edge Traffic (Always Rendered) -->
