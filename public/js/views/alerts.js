@@ -22,7 +22,7 @@ export async function alertsView() {
                     <h2 class="page-title" style="font-size: 1.25rem;">Alert Events</h2>
                     <select id="event-status-filter" class="form-select" style="width: auto; min-width: 170px;">
                         <option value="active" selected>Active</option>
-                        <option value="resolved">Resolved (last 7d)</option>
+                        <option value="resolved">Resolved</option>
                         <option value="">All Statuses</option>
                     </select>
                 </div>
