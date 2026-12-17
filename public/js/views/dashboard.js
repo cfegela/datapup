@@ -463,7 +463,6 @@ export async function applicationDashboardView(params) {
                     <section class="dashboard-row" id="panel-core">
                         <div class="dashboard-row-header">
                             <h2 class="dashboard-row-title">Application Health &amp; Edge Traffic <span class="badge badge-primary">Core</span></h2>
-                            <small style="color: var(--text-secondary);">Zero-traffic buckets plot at 0; unpolled windows render as gaps</small>
                         </div>
                         <div class="chart-grid">
                             <div class="chart-card">
