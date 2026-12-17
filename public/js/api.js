@@ -208,10 +208,6 @@ class APIClient {
         return this.request(`/alerts/events/${id}/resolve`, { method: 'POST' });
     }
 
-    async evaluateAlerts() {
-        return this.request('/alerts/evaluate', { method: 'POST' });
-    }
-
     // Webhooks
     async getWebhooks() {
         return this.request('/webhooks');

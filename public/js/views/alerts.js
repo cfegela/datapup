@@ -12,7 +12,6 @@ export async function alertsView() {
             <div class="page-header">
                 <h1 class="page-title">Alerts &amp; Webhooks</h1>
                 <div class="actions">
-                    ${isAdmin ? '<button type="button" class="btn btn-secondary btn-sm" id="eval-alerts-btn">Evaluate Rules Now</button>' : ''}
                     ${isAdmin ? '<a href="/webhooks/new" class="btn btn-primary btn-sm">Add Webhook</a>' : ''}
                 </div>
             </div>
@@ -52,24 +51,6 @@ export async function alertsView() {
         statusFilter = e.target.value;
         loadEvents();
     });
-
-    const evalBtn = container.querySelector('#eval-alerts-btn');
-    if (evalBtn) {
-        evalBtn.addEventListener('click', async () => {
-            evalBtn.disabled = true;
-            evalBtn.textContent = 'Evaluating...';
-            try {
-                const res = await api.evaluateAlerts();
-                noticeEl.innerHTML = `<div class="form-success">Evaluated ${res.rules_evaluated} rule(s): ${res.alerts_opened} opened, ${res.alerts_resolved} resolved, ${res.webhooks_sent} webhook(s) dispatched.</div>`;
-                await Promise.all([loadEvents(), loadWebhooks()]);
-            } catch (err) {
-                noticeEl.innerHTML = `<div class="form-error">${escapeHtml(err.message)}</div>`;
-            } finally {
-                evalBtn.disabled = false;
-                evalBtn.textContent = 'Evaluate Rules Now';
-            }
-        });
-    }
 
     async function loadEvents() {
         const el = container.querySelector('#events-container');

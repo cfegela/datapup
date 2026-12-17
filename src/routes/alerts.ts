@@ -11,8 +11,6 @@ import {
   requireOrganization,
   requireRole,
 } from '../middleware/auth';
-import { rateLimit } from '../middleware/rateLimit';
-import { evaluateAccountAlerts } from '../services/alerts';
 import type { AlertSeverity, AppContext } from '../types';
 import { isValidUUID, nowIso, parseFiniteNumber, sanitizeString } from '../utils/validation';
 
@@ -42,8 +40,6 @@ function validateRuleConfig(raw: unknown): { ok: true; json: string } | { ok: fa
   }
   return { ok: true, json: JSON.stringify(clean) };
 }
-
-const evaluateLimit = rateLimit({ limit: 30, windowMs: 5 * 60 * 1000 });
 
 export const alertRoutes = new Hono<AppContext>();
 alertRoutes.use('*', authenticate, requireOrganization);
@@ -253,36 +249,4 @@ alertRoutes.post('/events/:id/resolve', requireRole('org_admin'), async (c) => {
     .bind(id)
     .first<Record<string, unknown>>();
   return c.json(mapAlertEvent(row!), 200);
-});
-
-alertRoutes.post('/evaluate', requireRole('org_admin'), evaluateLimit, async (c) => {
-  const orgId = organizationIdOf(c.get('user'));
-  const { results } = await c.env.DB.prepare(
-    `SELECT id FROM cloudflare_accounts WHERE organization_id = ? AND is_enabled = 1`
-  )
-    .bind(orgId)
-    .all<{ id: string }>();
-
-  let rulesEvaluated = 0;
-  let alertsOpened = 0;
-  let alertsResolved = 0;
-  let webhooksSent = 0;
-
-  for (const acct of results) {
-    const r = await evaluateAccountAlerts(c.env.DB, c.env, orgId, acct.id);
-    rulesEvaluated += r.rules_evaluated;
-    alertsOpened += r.alerts_opened;
-    alertsResolved += r.alerts_resolved;
-    webhooksSent += r.webhooks_sent;
-  }
-
-  return c.json(
-    {
-      rules_evaluated: rulesEvaluated,
-      alerts_opened: alertsOpened,
-      alerts_resolved: alertsResolved,
-      webhooks_sent: webhooksSent,
-    },
-    200
-  );
 });
