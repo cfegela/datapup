@@ -11,7 +11,7 @@ import {
   requireRole,
 } from '../middleware/auth';
 import { rateLimit } from '../middleware/rateLimit';
-import { generateDashboardAiSummary, generateLogsAiSummary } from '../services/aiSummary';
+import { generateDashboardAiSummary } from '../services/aiSummary';
 import { buildApplicationDashboard, parseTimeframe } from '../services/dashboards';
 import {
   fetchApplicationLiveLogs,
@@ -55,32 +55,7 @@ applicationRoutes.get('/', async (c) => {
     .bind(...binds)
     .all<Record<string, unknown>>();
 
-  const { results: resCounts } = await c.env.DB.prepare(
-    `SELECT app_id, resource_type, COUNT(*) AS cnt
-     FROM discovered_resources
-     WHERE organization_id = ? AND status = 'active' AND app_id IS NOT NULL
-     GROUP BY app_id, resource_type`
-  )
-    .bind(orgId)
-    .all<{ app_id: string; resource_type: string; cnt: number }>();
-
-  const countsByApp = new Map<string, Record<string, number>>();
-  for (const row of resCounts) {
-    let map = countsByApp.get(row.app_id);
-    if (!map) {
-      map = {};
-      countsByApp.set(row.app_id, map);
-    }
-    map[row.resource_type] = Number(row.cnt);
-  }
-
-  const apps = appRows.map((r) => {
-    const app = mapApplication(r);
-    app.resource_counts = countsByApp.get(app.id) || {};
-    return app;
-  });
-
-  return c.json(apps, 200);
+  return c.json(appRows.map(mapApplication), 200);
 });
 
 applicationRoutes.get('/:id', async (c) => {
@@ -156,26 +131,6 @@ applicationRoutes.get('/:id/logs', liveLogsLimit, async (c) => {
   });
   if (!result) return c.json({ error: 'application not found' }, 404);
   return c.json(result, 200);
-});
-
-applicationRoutes.get('/:id/logs/ai-summary', aiSummaryLimit, async (c) => {
-  const id = c.req.param('id');
-  if (!isValidUUID(id)) return c.json({ error: 'invalid application ID' }, 400);
-  const orgId = organizationIdOf(c.get('user'));
-  const timeframe = parseLogTimeframe(c.req.query('timeframe'));
-  const level = parseLogLevel(c.req.query('level'));
-  const search = (c.req.query('search') || '').trim().slice(0, 200);
-  const rawLimit = Number(c.req.query('limit') ?? 100);
-  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(10, Math.round(rawLimit)), 200) : 100;
-
-  const summary = await generateLogsAiSummary(c.env.DB, c.env, orgId, id, {
-    timeframe,
-    level,
-    search: search || undefined,
-    limit,
-  });
-  if (!summary) return c.json({ error: 'application not found' }, 404);
-  return c.json(summary, 200);
 });
 
 applicationRoutes.get('/:id/resources', async (c) => {

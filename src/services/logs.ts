@@ -96,7 +96,7 @@ export async function fetchApplicationLiveLogs(
   if (!isWorkerApp(appRow)) {
     return {
       available: false,
-      reason: 'Live Workers Logs are only available for Cloudflare Worker applications.',
+      reason: 'Workers Logs are only available for Cloudflare Worker applications.',
       app_name: appRow.name,
       timeframe,
       level,
@@ -177,4 +177,165 @@ export async function fetchApplicationLiveLogs(
     level,
     events: res.events,
   };
+}
+
+/**
+ * Fetches a correlated set of Worker logs for the unified AI dashboard summary:
+ * runs targeted parallel queries for errors, non-ok exception outcomes, and a
+ * recent baseline sample so errors earlier in the timeframe are never drowned
+ * out by high-volume routine traffic. Bounded by a short timeout so slow
+ * upstream API calls gracefully degrade to metrics-only summaries.
+ */
+export async function fetchApplicationSummaryLogs(
+  db: D1Database,
+  env: Env,
+  organizationId: string,
+  appId: string,
+  opts: {
+    timeframe?: LogTimeframeKey;
+    nowSec?: number;
+    fetchFn?: typeof fetch;
+    timeoutMs?: number;
+  } = {}
+): Promise<LiveLogsResponse | null> {
+  const timeframe = opts.timeframe ?? '1h';
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
+  const durationSec = LOG_TIMEFRAME_SEC[timeframe];
+  const timeoutMs = opts.timeoutMs ?? 3000;
+
+  const appRow = await db
+    .prepare(
+      `SELECT id, name, script_name, is_shared_bucket, cf_account_record_id
+       FROM applications
+       WHERE id = ? AND organization_id = ?`
+    )
+    .bind(appId, organizationId)
+    .first<{
+      id: string;
+      name: string;
+      script_name: string;
+      is_shared_bucket: number;
+      cf_account_record_id: string;
+    }>();
+
+  if (!appRow) return null;
+
+  if (!isWorkerApp(appRow)) {
+    return {
+      available: false,
+      reason: 'Workers Logs are only available for Cloudflare Worker applications.',
+      app_name: appRow.name,
+      timeframe,
+      level: 'all',
+      events: [],
+    };
+  }
+
+  const acctRow = await db
+    .prepare(`SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`)
+    .bind(appRow.cf_account_record_id, organizationId)
+    .first<Record<string, unknown>>();
+
+  if (!acctRow) {
+    return {
+      available: false,
+      reason: 'Linked Cloudflare account not found.',
+      app_name: appRow.name,
+      script_name: appRow.script_name,
+      timeframe,
+      level: 'all',
+      events: [],
+    };
+  }
+
+  const account = mapCloudflareAccountWithSecret(acctRow);
+  let token: string;
+  try {
+    token = await decryptSecret(account.encrypted_token, account.token_iv, env.TOKEN_ENCRYPTION_KEY);
+  } catch {
+    return {
+      available: false,
+      error: 'Failed to decrypt Cloudflare API token.',
+      app_name: appRow.name,
+      script_name: appRow.script_name,
+      timeframe,
+      level: 'all',
+      events: [],
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const fromMs = (nowSec - durationSec) * 1000;
+  const toMs = nowSec * 1000;
+  const client = new CloudflareClient(token, opts.fetchFn);
+
+  try {
+    const [errRes, excRes, recentRes] = await Promise.all([
+      client.queryObservabilityLogs(account.cf_account_id, {
+        fromMs,
+        toMs,
+        scriptName: appRow.script_name,
+        filters: [{ key: '$metadata.level', operation: 'eq', type: 'string', value: 'error' }],
+        limit: 50,
+        signal: controller.signal,
+      }),
+      client.queryObservabilityLogs(account.cf_account_id, {
+        fromMs,
+        toMs,
+        scriptName: appRow.script_name,
+        filters: [{ key: '$workers.outcome', operation: 'neq', type: 'string', value: 'ok' }],
+        limit: 50,
+        signal: controller.signal,
+      }),
+      client.queryObservabilityLogs(account.cf_account_id, {
+        fromMs,
+        toMs,
+        scriptName: appRow.script_name,
+        limit: 60,
+        signal: controller.signal,
+      }),
+    ]);
+
+    const anyOk = errRes.ok || excRes.ok || recentRes.ok;
+    if (!anyOk) {
+      const firstFail = !recentRes.ok ? recentRes : !errRes.ok ? errRes : excRes;
+      return {
+        available: false,
+        permission_missing: firstFail.permissionMissing,
+        error: firstFail.error,
+        app_name: appRow.name,
+        script_name: appRow.script_name,
+        timeframe,
+        level: 'all',
+        events: [],
+      };
+    }
+
+    // Merge & deduplicate events across all three queries
+    const merged = new Map<string, NormalizedLogEvent>();
+    for (const batch of [errRes, excRes, recentRes]) {
+      if (!batch.ok) continue;
+      for (const ev of batch.events) {
+        const dedupeKey = ev.id || `${ev.timestamp_ms}:${ev.outcome || ''}:${ev.message}`;
+        if (!merged.has(dedupeKey)) {
+          merged.set(dedupeKey, ev);
+        }
+      }
+    }
+
+    const events = Array.from(merged.values()).sort((a, b) => b.timestamp_ms - a.timestamp_ms);
+
+    return {
+      available: true,
+      app_name: appRow.name,
+      script_name: appRow.script_name,
+      timeframe,
+      level: 'all',
+      events,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }

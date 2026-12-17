@@ -11,7 +11,6 @@ export async function applicationsListView() {
             <div class="page-header">
                 <h1 class="page-title">Applications</h1>
             </div>
-            <div id="apps-summary"></div>
             <div id="apps-content"><div class="loading">Loading applications...</div></div>
         </div>
     `;
@@ -21,44 +20,12 @@ export async function applicationsListView() {
 
     async function load() {
         try {
-            const [accts, fetchedApps, openAlerts] = await Promise.all([
+            const [accts, fetchedApps] = await Promise.all([
                 api.getAccounts(),
                 api.getApplications(),
-                api.getAlertEvents({ status: 'firing' }),
             ]);
             accounts = accts;
             apps = fetchedApps;
-
-            const activeApps = apps.filter(a => a.status === 'active');
-            const totalResources = activeApps.reduce((sum, a) => {
-                const counts = a.resource_counts || {};
-                return sum + Object.values(counts).reduce((s, n) => s + n, 0);
-            }, 0);
-
-            container.querySelector('#apps-summary').innerHTML = `
-                <div class="kpi-grid">
-                    <div class="kpi-card">
-                        <div class="kpi-label">Cloudflare Accounts</div>
-                        <div class="kpi-value is-primary">${accounts.length}</div>
-                        <div class="kpi-sub">${accounts.filter(a => a.token_status === 'valid').length} verified</div>
-                    </div>
-                    <div class="kpi-card">
-                        <div class="kpi-label">Active Applications</div>
-                        <div class="kpi-value">${activeApps.length}</div>
-                        <div class="kpi-sub">Auto-discovered Workers</div>
-                    </div>
-                    <div class="kpi-card">
-                        <div class="kpi-label">Bound Resources</div>
-                        <div class="kpi-value">${totalResources}</div>
-                        <div class="kpi-sub">Workers, D1, R2, DO, AI, Zones</div>
-                    </div>
-                    <div class="kpi-card">
-                        <div class="kpi-label">Firing Alerts</div>
-                        <div class="kpi-value ${openAlerts.length > 0 ? 'is-danger' : 'is-success'}">${openAlerts.length}</div>
-                        <div class="kpi-sub"><a href="/alerts" style="color: var(--primary); text-decoration: none;">View alert feed &rarr;</a></div>
-                    </div>
-                </div>
-            `;
 
             if (accounts.length === 0) {
                 container.querySelector('#apps-content').innerHTML = `

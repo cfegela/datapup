@@ -87,21 +87,54 @@ export async function applicationDashboardView(params) {
         return '<span class="badge badge-success">Healthy</span>';
     }
 
-    async function loadAiSummary(summaryRoot, seq, forceRefresh = false) {
+    async function loadAiSummary(summaryRoot, seq, forceRefresh = false, hasLogs = false) {
         if (!summaryRoot) return;
+        const scopeLabel = hasLogs ? `${timeframe} metrics & logs` : `${timeframe} metrics`;
+        const initialStage = hasLogs
+            ? `Pulling ${timeframe} metrics & logs...`
+            : `Pulling ${timeframe} metrics...`;
+
         summaryRoot.innerHTML = `
             <div class="ai-summary-card">
                 <div class="ai-summary-header">
                     <div class="ai-summary-title">Summary</div>
-                    <span class="ai-summary-meta">Analyzing ${escapeHtml(timeframe)} metrics...</span>
+                    <span class="ai-summary-meta" id="ai-summary-stage">Analyzing ${escapeHtml(scopeLabel)}...</span>
                 </div>
-                <p class="ai-summary-body" style="margin-bottom: 0;">Generating plain-English interpretation of current traffic, latency, database, and error telemetry...</p>
+                <div class="ai-summary-status-row">
+                    <p class="ai-summary-body" id="ai-summary-status-text" style="margin-bottom: 0;">${escapeHtml(initialStage)}</p>
+                </div>
+                <div class="ai-summary-progress-track" role="progressbar" aria-label="Generating summary" aria-valuemin="0" aria-valuemax="100" aria-valuenow="18">
+                    <div class="ai-summary-progress-bar" id="ai-summary-progress-bar"></div>
+                </div>
             </div>
         `;
+
+        const progressTimers = [];
+        const updateProgress = (pct, statusText) => {
+            if (seq !== renderSeq) return;
+            const bar = summaryRoot.querySelector('#ai-summary-progress-bar');
+            const track = summaryRoot.querySelector('.ai-summary-progress-track');
+            const textEl = summaryRoot.querySelector('#ai-summary-status-text');
+            if (bar) bar.style.width = `${pct}%`;
+            if (track) track.setAttribute('aria-valuenow', String(pct));
+            if (textEl && statusText) textEl.textContent = statusText;
+        };
+
+        progressTimers.push(
+            setTimeout(
+                () => updateProgress(45, hasLogs ? 'Correlating metrics and logs...' : 'Analyzing telemetry metrics...'),
+                450
+            ),
+            setTimeout(() => updateProgress(74, 'Generating summary...'), 1400),
+            setTimeout(() => updateProgress(90, 'Finalizing summary...'), 3000)
+        );
+
         try {
             const ai = await api.getApplicationAiSummary(appId, timeframe, forceRefresh);
             if (seq !== renderSeq) return; // stale response after timeframe/tab change
-            const insights = Array.isArray(ai.insights) ? ai.insights : [];
+            const insights = (Array.isArray(ai.insights) ? ai.insights : [])
+                .map(item => String(item ?? '').trim().replace(/^(?:[-*•·–—]+|\d+[.)])\s+/, '').trim())
+                .filter(Boolean);
             summaryRoot.innerHTML = `
                 <div class="ai-summary-card status-${escapeHtml(ai.status || 'healthy')}">
                     <div class="ai-summary-header">
@@ -125,7 +158,7 @@ export async function applicationDashboardView(params) {
             `;
             const refreshBtn = summaryRoot.querySelector('#ai-refresh-btn');
             if (refreshBtn) {
-                refreshBtn.addEventListener('click', () => loadAiSummary(summaryRoot, seq, true));
+                refreshBtn.addEventListener('click', () => loadAiSummary(summaryRoot, seq, true, hasLogs));
             }
         } catch (err) {
             if (seq !== renderSeq) return;
@@ -135,13 +168,15 @@ export async function applicationDashboardView(params) {
                         <div class="ai-summary-title">Summary</div>
                         <button type="button" class="btn btn-secondary btn-sm" id="ai-retry-btn">Retry</button>
                     </div>
-                    <p class="ai-summary-body" style="margin-bottom: 0; color: var(--text-secondary);">Unable to generate AI summary right now: ${escapeHtml(err.message)}</p>
+                    <p class="ai-summary-body" style="margin-bottom: 0; color: var(--text-secondary);">Unable to generate summary right now: ${escapeHtml(err.message)}</p>
                 </div>
             `;
             const retryBtn = summaryRoot.querySelector('#ai-retry-btn');
             if (retryBtn) {
-                retryBtn.addEventListener('click', () => loadAiSummary(summaryRoot, seq, true));
+                retryBtn.addEventListener('click', () => loadAiSummary(summaryRoot, seq, true, hasLogs));
             }
+        } finally {
+            for (const t of progressTimers) clearTimeout(t);
         }
     }
 
@@ -164,69 +199,6 @@ export async function applicationDashboardView(params) {
             });
         } catch {
             return iso;
-        }
-    }
-
-    async function loadLogsAiSummary(summaryRoot, seq) {
-        if (!summaryRoot) return;
-        summaryRoot.innerHTML = `
-            <div class="ai-summary-card">
-                <div class="ai-summary-header">
-                    <div class="ai-summary-title">Summary</div>
-                    <span class="ai-summary-meta">Analyzing ${escapeHtml(timeframe)} logs...</span>
-                </div>
-                <p class="ai-summary-body" style="margin-bottom: 0;">Generating plain-English summary of matching Workers log events...</p>
-            </div>
-        `;
-        try {
-            const ai = await api.getApplicationLogsAiSummary(appId, {
-                timeframe,
-                level: logLevel,
-                search: logSearch,
-                limit: 100,
-            });
-            if (seq !== renderSeq) return;
-            const insights = Array.isArray(ai.insights) ? ai.insights : [];
-            summaryRoot.innerHTML = `
-                <div class="ai-summary-card status-${escapeHtml(ai.status || 'healthy')}">
-                    <div class="ai-summary-header">
-                        <div class="ai-summary-title">
-                            <span>Summary</span>
-                            ${aiStatusBadge(ai.status)}
-                        </div>
-                        <div class="ai-summary-meta">
-                            <span>Updated ${formatRelativeTime(ai.generated_at)}</span>
-                            <button type="button" class="btn btn-secondary btn-sm" id="logs-ai-refresh-btn">Regenerate</button>
-                        </div>
-                    </div>
-                    <div class="ai-summary-headline">${escapeHtml(ai.headline || '')}</div>
-                    <p class="ai-summary-body">${escapeHtml(ai.summary || '')}</p>
-                    ${insights.length > 0 ? `
-                        <ul class="ai-summary-insights">
-                            ${insights.map(item => `<li>${escapeHtml(item)}</li>`).join('')}
-                        </ul>
-                    ` : ''}
-                </div>
-            `;
-            const refreshBtn = summaryRoot.querySelector('#logs-ai-refresh-btn');
-            if (refreshBtn) {
-                refreshBtn.addEventListener('click', () => loadLogsAiSummary(summaryRoot, seq));
-            }
-        } catch (err) {
-            if (seq !== renderSeq) return;
-            summaryRoot.innerHTML = `
-                <div class="ai-summary-card">
-                    <div class="ai-summary-header">
-                        <div class="ai-summary-title">Summary</div>
-                        <button type="button" class="btn btn-secondary btn-sm" id="logs-ai-retry-btn">Retry</button>
-                    </div>
-                    <p class="ai-summary-body" style="margin-bottom: 0; color: var(--text-secondary);">Unable to generate log summary right now: ${escapeHtml(err.message)}</p>
-                </div>
-            `;
-            const retryBtn = summaryRoot.querySelector('#logs-ai-retry-btn');
-            if (retryBtn) {
-                retryBtn.addEventListener('click', () => loadLogsAiSummary(summaryRoot, seq));
-            }
         }
     }
 
@@ -259,7 +231,7 @@ export async function applicationDashboardView(params) {
 
                 ${!data.available ? `
                     <div class="log-callout">
-                        <strong>${data.permission_missing ? 'Workers Observability API permission required' : 'Live Workers Logs unavailable'}</strong>
+                        <strong>${data.permission_missing ? 'Workers Observability API permission required' : 'Workers Logs unavailable'}</strong>
                         <div>${escapeHtml(data.error || data.reason || 'Unable to query Cloudflare Workers Observability API.')}</div>
                         ${data.permission_missing ? `
                             <ul>
@@ -271,11 +243,9 @@ export async function applicationDashboardView(params) {
                 ` : ''}
 
                 ${data.available ? `
-                    <div id="logs-ai-summary-root"></div>
-
                     <div class="card">
                         <div class="dashboard-row-header" style="margin-bottom: 0.75rem;">
-                            <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Live Workers Logs (${events.length})</h3>
+                            <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Logs (${events.length})</h3>
                             <small style="color: var(--text-secondary);">Pulled on-demand from Cloudflare &middot; Click any row to inspect JSON</small>
                         </div>
                         ${events.length === 0 ? `
@@ -356,14 +326,9 @@ export async function applicationDashboardView(params) {
                     }
                 });
             });
-
-            if (data.available) {
-                const logsSummaryRoot = logsRoot.querySelector('#logs-ai-summary-root');
-                void loadLogsAiSummary(logsSummaryRoot, seq);
-            }
         } catch (err) {
             if (seq !== renderSeq) return;
-            logsRoot.innerHTML = `<div class="card"><p style="color: var(--danger);">Failed to query live logs: ${escapeHtml(err.message)}</p></div>`;
+            logsRoot.innerHTML = `<div class="card"><p style="color: var(--danger);">Failed to query logs: ${escapeHtml(err.message)}</p></div>`;
         }
     }
 
@@ -412,7 +377,7 @@ export async function applicationDashboardView(params) {
                             ${isWorkerApp ? `
                             <div class="timeframe-bar" role="tablist" aria-label="Dashboard view">
                                 <button type="button" class="timeframe-btn dashboard-tab-btn ${activeTab === 'overview' ? 'active' : ''}" data-tab="overview">Overview</button>
-                                <button type="button" class="timeframe-btn dashboard-tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Live Logs</button>
+                                <button type="button" class="timeframe-btn dashboard-tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Logs</button>
                             </div>
                             ` : ''}
                             <div class="timeframe-bar" role="group" aria-label="Timeframe">
@@ -425,7 +390,7 @@ export async function applicationDashboardView(params) {
                         </div>
                     </div>
 
-                    ${activeTab === 'logs' ? `<div id="live-logs-root"></div>` : `
+                    ${activeTab === 'logs' ? `<div id="logs-root"></div>` : `
 
                     <!-- Top KPI Bar -->
                     <div class="kpi-grid">
@@ -757,13 +722,13 @@ export async function applicationDashboardView(params) {
             });
 
             if (activeTab === 'logs') {
-                const logsRoot = container.querySelector('#live-logs-root');
+                const logsRoot = container.querySelector('#logs-root');
                 if (logsRoot) await renderLogsPanel(logsRoot, mySeq);
             } else {
                 renderAllCharts(dash);
                 const summaryRoot = container.querySelector('#ai-summary-root');
-                // Load AI interpretation asynchronously so charts render immediately
-                void loadAiSummary(summaryRoot, mySeq, false);
+                // Load correlated metrics + logs summary asynchronously so charts render immediately
+                void loadAiSummary(summaryRoot, mySeq, false, isWorkerApp);
             }
         } catch (error) {
             container.innerHTML = `

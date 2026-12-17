@@ -102,7 +102,6 @@ export interface Application {
   last_seen_at: string;
   created_at: string;
   updated_at: string;
-  resource_counts?: Record<string, number>;
   firing_alerts?: number;
 }
 

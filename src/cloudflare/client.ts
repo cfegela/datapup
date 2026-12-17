@@ -118,6 +118,7 @@ export interface ObservabilityLogQuery {
   filterCombination?: 'and' | 'or';
   search?: string;
   limit?: number;
+  signal?: AbortSignal;
 }
 
 export interface NormalizedLogEvent {
@@ -372,13 +373,15 @@ export class CloudflareClient {
 
   private async restPost<T>(
     path: string,
-    body: unknown
+    body: unknown,
+    signal?: AbortSignal
   ): Promise<{ ok: boolean; status: number; data?: CfApiEnvelope<T>; error?: string }> {
     try {
       const res = await this.fetchFn(`${CF_API_BASE}${path}`, {
         method: 'POST',
         headers: this.authHeaders(),
         body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
       });
       const text = await res.text();
       let parsed: CfApiEnvelope<T> | undefined;
@@ -453,7 +456,8 @@ export class CloudflareClient {
 
     const res = await this.restPost<{ events?: { events?: unknown[] } | unknown[] }>(
       `/accounts/${encodeURIComponent(cfAccountId)}/workers/observability/telemetry/query`,
-      payload
+      payload,
+      opts.signal
     );
 
     if (!res.ok) {

@@ -6,8 +6,8 @@ import { applyAbrScaling, clampWindowToLimits } from '../src/cloudflare/graphql'
 import { encryptSecret } from '../src/crypto/tokenCrypto';
 import { mapCloudflareAccountWithSecret } from '../src/db/mappers';
 import {
+  AI_SUMMARY_MODEL,
   generateDashboardAiSummary,
-  generateLogsAiSummary,
   parseAiSummaryResponse,
 } from '../src/services/aiSummary';
 import { dispatchWebhook, evaluateAccountAlerts } from '../src/services/alerts';
@@ -979,7 +979,7 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     expect(remainingAlerts.results.map((r) => r.id)).toEqual(['ev-old-firing', 'ev-recent-resolved']);
   });
 
-  it('queries live Workers Observability logs, generates AI log summaries, and handles missing permissions gracefully', async () => {
+  it('queries Workers Observability logs and handles missing permissions gracefully', async () => {
     const { orgId, account } = await setupOrgAndAccount();
     const nowSec = Math.floor(Date.now() / 1000 / 60) * 60;
     const nowMs = nowSec * 1000;
@@ -1015,7 +1015,7 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
                     cpuTimeMs: 4.5,
                     wallTimeMs: 22.1,
                     exceptions: [{ name: 'TypeError', message: 'Cannot read properties of undefined' }],
-                    event: { request: { method: 'POST', url: 'https://api.example.com/checkout' }, response: { status: 500 } },
+                    event: { request: { method: 'POST', url: 'https://api.example.com/checkout?token=secret' }, response: { status: 500 } },
                   },
                 },
                 {
@@ -1031,7 +1031,7 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       return mockJson({ success: false }, 404);
     };
 
-    // 1. Live logs proxy returns normalized events; non-worker returns available:false
+    // 1. Logs proxy returns normalized events; non-worker returns available:false
     const liveRes = await fetchApplicationLiveLogs(env.DB, env, orgId, appId, {
       timeframe: '1h',
       level: 'all',
@@ -1048,47 +1048,7 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     });
     expect(sharedLive?.available).toBe(false);
 
-    // 2. AI log summary via mocked Workers AI normalizes generic wording to app name
-    const mockAiEnv = {
-      ...env,
-      AI: {
-        run: async () => ({
-          response: JSON.stringify({
-            status: 'degraded',
-            headline: 'Cloudflare application is experiencing checkout exceptions',
-            summary: 'Two errors appeared in the last hour including an uncaught TypeError on POST /checkout.',
-            insights: [
-              'Investigate TypeError in POST /checkout returning HTTP 500.',
-              'Verify Stripe webhook signing secret configuration.',
-            ],
-          }),
-        }),
-      } as unknown as Ai,
-    };
-
-    const aiLogs = await generateLogsAiSummary(env.DB, mockAiEnv, orgId, appId, {
-      timeframe: '1h',
-      level: 'all',
-      nowSec,
-      fetchFn: obsFetch,
-    });
-    expect(aiLogs?.source).toBe('workers_ai');
-    expect(aiLogs?.status).toBe('degraded');
-    expect(aiLogs?.headline).toBe('checkout-worker is experiencing checkout exceptions');
-    expect(aiLogs?.insights).toHaveLength(2);
-
-    // 3. Deterministic fallback works when AI binding is absent
-    const fbLogs = await generateLogsAiSummary(env.DB, { ...env, AI: undefined }, orgId, appId, {
-      timeframe: '1h',
-      level: 'all',
-      nowSec,
-      fetchFn: obsFetch,
-    });
-    expect(fbLogs?.source).toBe('fallback');
-    expect(fbLogs?.status).toBe('degraded');
-    expect(fbLogs?.headline).toContain('checkout-worker');
-
-    // 4. Missing Workers Observability permission fails softly
+    // 2. Missing Workers Observability permission fails softly
     const forbiddenFetch: typeof fetch = async () =>
       mockJson({ success: false, errors: [{ code: 10000, message: 'Authentication error: missing Workers Observability permission' }] }, 403);
 
@@ -1101,10 +1061,11 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
     expect(permLive?.permission_missing).toBe(true);
   });
 
-  it('generates, parses, caches, and falls back cleanly for dashboard AI telemetry summaries', async () => {
+  it('generates, correlates metrics + logs, parses, caches, and falls back cleanly for unified dashboard AI summaries', async () => {
     const { orgId, account } = await setupOrgAndAccount();
     const nowSec = Math.floor(Date.now() / 1000 / 60) * 60;
-    const nowIsoStr = new Date(nowSec * 1000).toISOString();
+    const nowMs = nowSec * 1000;
+    const nowIsoStr = new Date(nowMs).toISOString();
     const appId = crypto.randomUUID();
 
     await env.DB.prepare(
@@ -1165,63 +1126,142 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       },
     ]);
 
-    // 1. Parser handles fenced JSON and rejects invalid payloads
-    const parsed = parseAiSummaryResponse(
+    const obsFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith(`/accounts/${CF_ACCOUNT_ID}/workers/observability/telemetry/query`)) {
+        return mockJson({
+          success: true,
+          result: {
+            events: {
+              events: [
+                {
+                  timestamp: nowMs - 15_000,
+                  $metadata: { id: 'corr-1', service: 'ai-dash-app', requestId: 'req-c1' },
+                  $workers: {
+                    outcome: 'exception',
+                    eventType: 'fetch',
+                    cpuTimeMs: 5.2,
+                    wallTimeMs: 38.0,
+                    exceptions: [{ name: 'TypeError', message: 'Cannot read properties of undefined' }],
+                    event: { request: { method: 'POST', url: 'https://api.example.com/checkout?secret=123' }, response: { status: 500 } },
+                  },
+                },
+                {
+                  timestamp: nowMs - 30_000,
+                  $metadata: { id: 'corr-2', service: 'ai-dash-app', level: 'info', message: 'Cron sync complete' },
+                  $workers: { outcome: 'ok', eventType: 'scheduled', cpuTimeMs: 8.1, wallTimeMs: 420.0 },
+                },
+              ],
+            },
+          },
+        });
+      }
+      return mockJson({ success: false }, 404);
+    };
+
+    // 1. Parser handles fenced JSON strings, JSON-mode objects, and rejects invalid payloads
+    const parsedStr = parseAiSummaryResponse(
       '```json\n{"status":"healthy","headline":"Running smoothly","summary":"Low error rate.","insights":["CPU is fast."]}\n```'
     );
-    expect(parsed).toEqual({
+    expect(parsedStr).toEqual({
       status: 'healthy',
       headline: 'Running smoothly',
       summary: 'Low error rate.',
       insights: ['CPU is fast.'],
     });
+    const parsedObj = parseAiSummaryResponse({
+      status: 'warning',
+      headline: 'Elevated errors on /checkout',
+      summary: 'Two errors matched POST /checkout.',
+      insights: ['* Fix TypeError on POST /checkout.\n* Check Stripe webhook secret.'],
+    });
+    expect(parsedObj?.status).toBe('warning');
+    expect(parsedObj?.insights).toEqual([
+      'Fix TypeError on POST /checkout.',
+      'Check Stripe webhook secret.',
+    ]);
     expect(parseAiSummaryResponse('not json')).toBeNull();
 
-    // 2. Mock Workers AI binding -> calls AI once, caches on second call, refreshes on force:true
+    // 2. Mock Workers AI binding -> uses Llama 3.3 70B, passes correlated metrics + logs digest, caches, refreshes on force:true
     let aiCalls = 0;
+    let lastModel = '';
+    let lastUserPrompt = '';
     const mockEnv = {
       ...env,
       AI: {
-        run: async () => {
+        run: async (model: string, input: { messages?: Array<{ role: string; content: string }> }) => {
           aiCalls++;
+          lastModel = model;
+          lastUserPrompt = input.messages?.find((m) => m.role === 'user')?.content || '';
+          // Return JSON-mode object response matching Workers AI structured output
           return {
-            response: JSON.stringify({
-              status: 'healthy',
-              headline: 'Cloudflare application is healthy with 0.4% error rate',
-              summary: 'The Worker handled 500 requests in the last hour with fast 6.4 ms P99 CPU time.',
+            response: {
+              status: 'warning',
+              headline: 'Cloudflare application is seeing isolated checkout errors',
+              summary: 'The Worker handled 500 requests with 2 errors (0.40%) tied to a TypeError on POST /checkout.',
               insights: [
-                'Wall time (45 ms) is higher than CPU time (6.4 ms), indicating I/O wait rather than compute bottlenecks.',
-                'Error rate of 0.40% is well within normal thresholds.',
+                'POST /checkout returned HTTP 500 due to an uncaught TypeError overlapping the error spike.',
+                'Scheduled cron runs account for 420 ms wall time while HTTP fetch latency remains fast.',
               ],
-            }),
+            },
           };
         },
       } as unknown as Ai,
     };
 
-    const res1 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', { nowSec });
+    const res1 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', {
+      nowSec,
+      fetchFn: obsFetch,
+    });
     expect(res1?.source).toBe('workers_ai');
+    expect(res1?.model).toBe(AI_SUMMARY_MODEL);
+    expect(lastModel).toBe('@cf/meta/llama-3.3-70b-instruct-fp8-fast');
     expect(res1?.cached).toBe(false);
-    expect(res1?.status).toBe('healthy');
-    expect(res1?.headline).toBe('ai-dash-app is healthy with 0.4% error rate');
+    expect(res1?.status).toBe('warning');
+    expect(res1?.headline).toBe('ai-dash-app is seeing isolated checkout errors');
     expect(aiCalls).toBe(1);
+    // Verify correlated digest passed both metrics and logs (with query string stripped from path)
+    expect(lastUserPrompt).toContain('"total_requests":500');
+    expect(lastUserPrompt).toContain('"top_error_groups"');
+    expect(lastUserPrompt).toContain('"/checkout"');
+    expect(lastUserPrompt).not.toContain('secret=123');
+    expect(lastUserPrompt).toContain('"timing_by_event_type"');
+    expect(lastUserPrompt).toContain('"spike_correlation"');
 
-    const res2 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', { nowSec: nowSec + 30 });
+    const res2 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', {
+      nowSec: nowSec + 30,
+      fetchFn: obsFetch,
+    });
     expect(res2?.cached).toBe(true);
     expect(aiCalls).toBe(1);
 
     const res3 = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '1h', {
       force: true,
       nowSec: nowSec + 30,
+      fetchFn: obsFetch,
     });
     expect(res3?.cached).toBe(false);
     expect(aiCalls).toBe(2);
 
-    // 3. Fallback summary works cleanly when AI binding is absent
+    // 3. Degrades gracefully to metrics-only when Workers Observability permission is missing
+    const forbiddenFetch: typeof fetch = async () =>
+      mockJson({ success: false, errors: [{ code: 10000, message: 'Forbidden' }] }, 403);
+    const resNoLogs = await generateDashboardAiSummary(env.DB, mockEnv, orgId, appId, '24h', {
+      nowSec,
+      fetchFn: forbiddenFetch,
+    });
+    expect(resNoLogs?.source).toBe('workers_ai');
+    expect(lastUserPrompt).toContain('"available":false');
+
+    // 4. Deterministic fallback works cleanly when AI binding is absent and surfaces correlated log errors
     const fallbackEnv = { ...env, AI: undefined };
-    const fb = await generateDashboardAiSummary(env.DB, fallbackEnv, orgId, appId, '6h', { nowSec });
+    const fb = await generateDashboardAiSummary(env.DB, fallbackEnv, orgId, appId, '6h', {
+      nowSec,
+      fetchFn: obsFetch,
+    });
     expect(fb?.source).toBe('fallback');
-    expect(fb?.insights.length).toBeGreaterThan(0);
+    expect(fb?.status).toBe('degraded');
+    expect(fb?.insights.some((i) => i.includes('/checkout'))).toBe(true);
     expect(fb?.summary).toContain('ai-dash-app');
   });
 });
