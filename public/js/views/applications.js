@@ -9,10 +9,7 @@ export async function applicationsListView() {
     container.innerHTML = `
         <div>
             <div class="page-header">
-                <div>
-                    <h1 class="page-title">Applications</h1>
-                    <p class="page-subtitle">Auto-discovered Cloudflare Workers and bound infrastructure across your organization</p>
-                </div>
+                <h1 class="page-title">Applications</h1>
             </div>
             <div id="apps-summary"></div>
             <div id="apps-content"><div class="loading">Loading applications...</div></div>

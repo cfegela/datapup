@@ -20,10 +20,7 @@ export async function accountsListView() {
     container.innerHTML = `
         <div>
             <div class="page-header">
-                <div>
-                    <h1 class="page-title">Cloudflare Accounts</h1>
-                    <p class="page-subtitle">Agentless, pull-only telemetry connections encrypted with AES-256-GCM</p>
-                </div>
+                <h1 class="page-title">Cloudflare Accounts</h1>
                 ${isAdmin ? '<a href="/accounts/new" class="btn btn-primary">Link Cloudflare Account</a>' : ''}
             </div>
             <div id="accounts-status"></div>
