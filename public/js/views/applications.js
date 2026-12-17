@@ -1,7 +1,6 @@
 import { api } from '../api.js';
 import { auth } from '../auth.js';
 import { escapeHtml, formatRelativeTime } from '../utils/formatting.js';
-import { sortByLabel } from '../utils/helpers.js';
 
 export async function applicationsListView() {
     const container = document.getElementById('view-container');
@@ -16,14 +15,10 @@ export async function applicationsListView() {
                 </div>
             </div>
             <div id="apps-summary"></div>
-            <div id="apps-filters" class="filter-bar"></div>
             <div id="apps-content"><div class="loading">Loading applications...</div></div>
         </div>
     `;
 
-    let selectedAccountId = '';
-    let selectedAppId = '';
-    let includeArchived = false;
     let accounts = [];
     let apps = [];
 
@@ -31,14 +26,11 @@ export async function applicationsListView() {
         try {
             const [accts, fetchedApps, openAlerts] = await Promise.all([
                 api.getAccounts(),
-                api.getApplications({ account_id: selectedAccountId || undefined, include_archived: includeArchived }),
+                api.getApplications(),
                 api.getAlertEvents({ status: 'firing' }),
             ]);
             accounts = accts;
             apps = fetchedApps;
-            if (selectedAppId && !apps.some(a => a.id === selectedAppId)) {
-                selectedAppId = '';
-            }
 
             const activeApps = apps.filter(a => a.status === 'active');
             const totalResources = activeApps.reduce((sum, a) => {
@@ -72,7 +64,6 @@ export async function applicationsListView() {
             `;
 
             if (accounts.length === 0) {
-                container.querySelector('#apps-filters').innerHTML = '';
                 container.querySelector('#apps-content').innerHTML = `
                     <div class="card">
                         <div class="empty-state">
@@ -91,7 +82,6 @@ export async function applicationsListView() {
                 return;
             }
 
-            renderFilters();
             renderTable();
         } catch (error) {
             container.querySelector('#apps-content').innerHTML = `
@@ -100,50 +90,15 @@ export async function applicationsListView() {
         }
     }
 
-    function renderFilters() {
-        const filtersEl = container.querySelector('#apps-filters');
-        const sortedAccounts = sortByLabel(accounts, a => a.name);
-        const sortedApps = sortByLabel(apps, a => a.name);
-        filtersEl.innerHTML = `
-            <select id="account-filter" class="form-select">
-                <option value="">All Accounts (${accounts.length})</option>
-                ${sortedAccounts.map(a => `<option value="${a.id}" ${selectedAccountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
-            </select>
-            <select id="app-filter" class="form-select">
-                <option value="">All Applications (${apps.length})</option>
-                ${sortedApps.map(a => `<option value="${a.id}" ${selectedAppId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
-            </select>
-            <label style="display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.875rem; color: var(--text-secondary); cursor: pointer;">
-                <input type="checkbox" id="include-archived" ${includeArchived ? 'checked' : ''}>
-                Show archived
-            </label>
-        `;
-
-        filtersEl.querySelector('#account-filter').addEventListener('change', (e) => {
-            selectedAccountId = e.target.value;
-            selectedAppId = '';
-            load();
-        });
-        filtersEl.querySelector('#app-filter').addEventListener('change', (e) => {
-            selectedAppId = e.target.value;
-            renderTable();
-        });
-        filtersEl.querySelector('#include-archived').addEventListener('change', (e) => {
-            includeArchived = e.target.checked;
-            load();
-        });
-    }
-
     function renderTable() {
         const contentEl = container.querySelector('#apps-content');
-        const filtered = selectedAppId ? apps.filter((app) => app.id === selectedAppId) : apps;
 
-        if (filtered.length === 0) {
+        if (apps.length === 0) {
             contentEl.innerHTML = `
                 <div class="card">
                     <div class="empty-state">
-                        <h2>No applications match</h2>
-                        <p>Try running Auto-Discovery on your Cloudflare account or adjusting filters.</p>
+                        <h2>No applications discovered yet</h2>
+                        <p>Try running Auto-Discovery on your Cloudflare account.</p>
                         <a href="/accounts" class="btn btn-secondary" style="margin-top: 1rem;">Manage Cloudflare Accounts</a>
                     </div>
                 </div>
@@ -165,7 +120,7 @@ export async function applicationsListView() {
                             </tr>
                         </thead>
                         <tbody>
-                            ${filtered.map(app => `
+                            ${apps.map(app => `
                                     <tr>
                                         <td data-label="Application">
                                             <a href="/applications/${app.id}" style="color: var(--primary); font-weight: 600; text-decoration: none;">
