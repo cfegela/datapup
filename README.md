@@ -10,6 +10,16 @@
 
 ## Screenshots
 
+### Login
+Multi-tenant authentication with invite-based organization registration.
+
+![Login](./screenshots/01-login.png)
+
+### Applications
+Auto-discovered Cloudflare applications across linked accounts with active alert status.
+
+![Applications](./screenshots/02-applications.png)
+
 ### Application Dashboard
 Correlated metrics + logs AI summary, core Worker & Edge HTTP charts, conditional D1/R2/Durable Objects/Workers AI panels, slow query inspection, and bound resource topology.
 
@@ -20,11 +30,6 @@ On-demand Cloudflare Workers Observability logs with level filtering, search, an
 
 ![Workers Logs](./screenshots/03.5-logs.png)
 
-### Applications
-Auto-discovered Cloudflare applications across linked accounts with active alert status.
-
-![Applications](./screenshots/02-applications.png)
-
 ### Alerts & Outbound Webhooks
 Live alert feed, configurable built-in alert rules, and signed Generic JSON / Slack / Discord webhooks.
 
@@ -34,11 +39,6 @@ Live alert feed, configurable built-in alert rules, and signed Generic JSON / Sl
 Multi-account onboarding with read-only token verification, discovery status, and manual poll controls.
 
 ![Cloudflare Accounts](./screenshots/05-accounts.png)
-
-### Login
-Multi-tenant authentication with invite-based organization registration.
-
-![Login](./screenshots/01-login.png)
 
 ---
 
