@@ -208,6 +208,10 @@ class APIClient {
         return this.request(`/alerts/events/${id}/resolve`, { method: 'POST' });
     }
 
+    async clearResolvedAlerts() {
+        return this.request('/alerts/events', { method: 'DELETE' });
+    }
+
     async evaluateAlerts() {
         return this.request('/alerts/evaluate', { method: 'POST' });
     }

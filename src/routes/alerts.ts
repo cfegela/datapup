@@ -170,7 +170,9 @@ alertRoutes.get('/events', async (c) => {
   const where = ['ae.organization_id = ?'];
   const binds: unknown[] = [orgId];
 
-  if (status && ['firing', 'acknowledged', 'resolved'].includes(status)) {
+  if (status === 'active') {
+    where.push(`ae.status IN ('firing', 'acknowledged')`);
+  } else if (status && ['firing', 'acknowledged', 'resolved'].includes(status)) {
     where.push('ae.status = ?');
     binds.push(status);
   }
@@ -204,6 +206,16 @@ alertRoutes.get('/events', async (c) => {
     .all<Record<string, unknown>>();
 
   return c.json(results.map(mapAlertEvent), 200);
+});
+
+alertRoutes.delete('/events', requireRole('org_admin'), async (c) => {
+  const orgId = organizationIdOf(c.get('user'));
+  const res = await c.env.DB.prepare(
+    `DELETE FROM alert_events WHERE organization_id = ? AND status = 'resolved'`
+  )
+    .bind(orgId)
+    .run();
+  return c.json({ deleted: res.meta.changes ?? 0 }, 200);
 });
 
 alertRoutes.post('/events/:id/acknowledge', requireRole('org_admin'), async (c) => {

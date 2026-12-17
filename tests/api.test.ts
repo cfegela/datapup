@@ -380,4 +380,52 @@ describe('Datapup Multi-Tenant Auth, RBAC & Crypto', () => {
       .first<{ app_id: string }>();
     expect(sq?.app_id).toBe(appB);
   });
+
+  it('filters active alert events and clears resolved events without touching open alerts', async () => {
+    const org = await registerOrg('Alerts Cleanup Org');
+    const now = new Date().toISOString();
+    const acctId = crypto.randomUUID();
+    const ruleId = crypto.randomUUID();
+    const firingId = crypto.randomUUID();
+    const ackId = crypto.randomUUID();
+    const resolvedId = crypto.randomUUID();
+    const enc = await encryptSecret('tok', env.TOKEN_ENCRYPTION_KEY);
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO cloudflare_accounts (id, organization_id, name, cf_account_id, encrypted_token, token_iv, token_status, permissions_json, is_enabled, created_at, updated_at)
+         VALUES (?, ?, 'Acct', '22222222222222222222222222222222', ?, ?, 'valid', '{}', 1, ?, ?)`
+      ).bind(acctId, org.orgId, enc.ciphertext, enc.iv, now, now),
+      env.DB.prepare(
+        `INSERT INTO alert_rules (id, organization_id, cf_account_record_id, rule_key, name, metric_target, severity, threshold_value, window_minutes, config_json, is_enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 'worker_error_spike', 'Worker Errors', 'worker', 'high', 2, 5, '{}', 1, ?, ?)`
+      ).bind(ruleId, org.orgId, acctId, now, now),
+      env.DB.prepare(
+        `INSERT INTO alert_events (id, organization_id, cf_account_record_id, rule_id, rule_key, resource_type, resource_id, severity, status, summary, metric_value, threshold_value, triggered_at)
+         VALUES (?, ?, ?, ?, 'worker_error_spike', 'worker', 'w1', 'high', 'firing', 'Firing alert', 5, 2, ?)`
+      ).bind(firingId, org.orgId, acctId, ruleId, now),
+      env.DB.prepare(
+        `INSERT INTO alert_events (id, organization_id, cf_account_record_id, rule_id, rule_key, resource_type, resource_id, severity, status, summary, metric_value, threshold_value, triggered_at)
+         VALUES (?, ?, ?, ?, 'worker_error_spike', 'worker', 'w2', 'high', 'acknowledged', 'Ack alert', 4, 2, ?)`
+      ).bind(ackId, org.orgId, acctId, ruleId, now),
+      env.DB.prepare(
+        `INSERT INTO alert_events (id, organization_id, cf_account_record_id, rule_id, rule_key, resource_type, resource_id, severity, status, summary, metric_value, threshold_value, triggered_at, resolved_at)
+         VALUES (?, ?, ?, ?, 'worker_error_spike', 'worker', 'w3', 'high', 'resolved', 'Resolved alert', 0, 2, ?, ?)`
+      ).bind(resolvedId, org.orgId, acctId, ruleId, now, now),
+    ]);
+
+    const activeRes = await call<Array<{ id: string }>>('/alerts/events?status=active', { token: org.token });
+    expect(activeRes.status).toBe(200);
+    expect(activeRes.body.map((e) => e.id).sort()).toEqual([ackId, firingId].sort());
+
+    const clearRes = await call<{ deleted: number }>('/alerts/events', {
+      token: org.token,
+      method: 'DELETE',
+    });
+    expect(clearRes.status).toBe(200);
+    expect(clearRes.body.deleted).toBe(1);
+
+    const remaining = await call<Array<{ id: string }>>('/alerts/events', { token: org.token });
+    expect(remaining.body.map((e) => e.id).sort()).toEqual([ackId, firingId].sort());
+  });
 });

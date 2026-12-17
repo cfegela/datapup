@@ -866,11 +866,11 @@ export async function runSlowPoll(
 }
 
 export const TELEMETRY_RETENTION_DAYS = 30;
-export const ALERT_HISTORY_RETENTION_DAYS = 90;
+export const ALERT_HISTORY_RETENTION_DAYS = 7;
 
 /**
  * Prunes expired telemetry points, slow queries, poll runs (>30d),
- * and resolved alert history (>90d) to keep D1 storage bounded.
+ * and resolved alert history (>7d) to keep D1 storage bounded.
  */
 export async function pruneOldTelemetry(
   db: D1Database,

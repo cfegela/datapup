@@ -941,6 +941,28 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       },
     ]);
 
+    const ruleId = crypto.randomUUID();
+    const oldResolvedIso = new Date((nowSec - 10 * 86400) * 1000).toISOString();
+    const recentResolvedIso = new Date((nowSec - 2 * 86400) * 1000).toISOString();
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO alert_rules (id, organization_id, cf_account_record_id, rule_key, name, metric_target, severity, threshold_value, window_minutes, config_json, is_enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 'worker_error_spike', 'Worker Errors', 'worker', 'high', 2, 5, '{}', 1, ?, ?)`
+      ).bind(ruleId, orgId, account.id, nowIsoStr, nowIsoStr),
+      env.DB.prepare(
+        `INSERT INTO alert_events (id, organization_id, cf_account_record_id, rule_id, rule_key, resource_type, resource_id, severity, status, summary, metric_value, threshold_value, triggered_at, resolved_at)
+         VALUES ('ev-old-resolved', ?, ?, ?, 'worker_error_spike', 'worker', 'prune-app', 'high', 'resolved', 'old', 0, 2, ?, ?)`
+      ).bind(orgId, account.id, ruleId, oldResolvedIso, oldResolvedIso),
+      env.DB.prepare(
+        `INSERT INTO alert_events (id, organization_id, cf_account_record_id, rule_id, rule_key, resource_type, resource_id, severity, status, summary, metric_value, threshold_value, triggered_at, resolved_at)
+         VALUES ('ev-recent-resolved', ?, ?, ?, 'worker_error_spike', 'worker', 'prune-app', 'high', 'resolved', 'recent', 0, 2, ?, ?)`
+      ).bind(orgId, account.id, ruleId, recentResolvedIso, recentResolvedIso),
+      env.DB.prepare(
+        `INSERT INTO alert_events (id, organization_id, cf_account_record_id, rule_id, rule_key, resource_type, resource_id, severity, status, summary, metric_value, threshold_value, triggered_at)
+         VALUES ('ev-old-firing', ?, ?, ?, 'worker_error_spike', 'worker', 'prune-app', 'high', 'firing', 'still firing', 5, 2, ?)`
+      ).bind(orgId, account.id, ruleId, oldResolvedIso),
+    ]);
+
     await pruneOldTelemetry(env.DB, nowSec);
     const remaining = await env.DB.prepare(
       `SELECT bucket_ts FROM metric_points WHERE organization_id = ? AND resource_id = 'prune-app'`
@@ -948,6 +970,13 @@ describe('Datapup Discovery, Telemetry Pipeline, Dashboards & Alert Engine', () 
       .bind(orgId)
       .all<{ bucket_ts: number }>();
     expect(remaining.results.map((r) => r.bucket_ts)).toEqual([recentTs]);
+
+    const remainingAlerts = await env.DB.prepare(
+      `SELECT id FROM alert_events WHERE organization_id = ? ORDER BY id ASC`
+    )
+      .bind(orgId)
+      .all<{ id: string }>();
+    expect(remainingAlerts.results.map((r) => r.id)).toEqual(['ev-old-firing', 'ev-recent-resolved']);
   });
 
   it('queries live Workers Observability logs, generates AI log summaries, and handles missing permissions gracefully', async () => {
