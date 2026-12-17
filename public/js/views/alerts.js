@@ -11,9 +11,6 @@ export async function alertsView() {
         <div>
             <div class="page-header">
                 <h1 class="page-title">Alerts &amp; Webhooks</h1>
-                <div class="actions">
-                    ${isAdmin ? '<a href="/webhooks/new" class="btn btn-primary btn-sm">Add Webhook</a>' : ''}
-                </div>
             </div>
             <div id="alerts-notice"></div>
 
