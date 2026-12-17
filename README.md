@@ -4,7 +4,41 @@
 
 # datapup.io
 
-**datapup.io** is a lightweight, zero-instrumentation, pull-only Cloudflare monitoring and auto-discovery platform built on a single **Cloudflare Worker with Static Assets**, **Cron Triggers**, **Hono (TypeScript)**, **Cloudflare D1 (SQLite)**, and a vanilla JavaScript SPA with vendored Chart.js.
+**datapup.io** is a lightweight, zero-instrumentation, pull-only Cloudflare monitoring and auto-discovery platform built on a single **Cloudflare Worker with Static Assets**, **Cron Triggers**, **Hono (TypeScript)**, **Cloudflare D1 (SQLite)**, **Workers AI**, and a vanilla JavaScript SPA with vendored Chart.js.
+
+---
+
+## Screenshots
+
+### Application Dashboard
+Correlated metrics + logs AI summary, core Worker & Edge HTTP charts, conditional D1/R2/Durable Objects/Workers AI panels, slow query inspection, and bound resource topology.
+
+![Application Dashboard](./screenshots/03-dashboard.png)
+
+### Workers Logs
+On-demand Cloudflare Workers Observability logs with level filtering, search, and expandable JSON payloads.
+
+![Workers Logs](./screenshots/03.5-logs.png)
+
+### Applications
+Auto-discovered Cloudflare applications across linked accounts with active alert status.
+
+![Applications](./screenshots/02-applications.png)
+
+### Alerts & Outbound Webhooks
+Live alert feed, configurable built-in alert rules, and signed Generic JSON / Slack / Discord webhooks.
+
+![Alerts & Outbound Webhooks](./screenshots/04-alerts.png)
+
+### Cloudflare Accounts
+Multi-account onboarding with read-only token verification, discovery status, and manual poll controls.
+
+![Cloudflare Accounts](./screenshots/05-accounts.png)
+
+### Login
+Multi-tenant authentication with invite-based organization registration.
+
+![Login](./screenshots/01-login.png)
 
 ---
 
