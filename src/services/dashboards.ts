@@ -348,7 +348,7 @@ export async function buildApplicationDashboard(
          WHERE organization_id = ? AND app_id = ? AND bucket_ts >= ?
          GROUP BY database_id, query_hash, query_text
          ORDER BY rows_read DESC, max_duration_ms DESC
-         LIMIT 20`
+         LIMIT 10`
       )
       .bind(organizationId, appId, startSec - spec.slowStepSec)
       .all<{

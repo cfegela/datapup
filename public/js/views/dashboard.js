@@ -520,7 +520,7 @@ export async function applicationDashboardView(params) {
                         </div>
                         <div class="card" style="margin-top: 1.25rem;">
                             <div class="dashboard-row-header" style="margin-bottom: 0.75rem;">
-                                <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Top Inefficient D1 Queries</h3>
+                                <h3 class="card-header" style="font-size: 1rem; margin: 0; border: 0; padding: 0;">Top 10 Slow D1 Queries</h3>
                                 ${panels.d1.top_slow_queries.length > 0 ? '<small style="color: var(--text-secondary);">Click any row to inspect full SQL</small>' : ''}
                             </div>
                             ${panels.d1.top_slow_queries.length === 0
