@@ -21,16 +21,11 @@ export async function alertsView() {
             <section class="manage-section" id="events-section">
                 <div class="page-header" style="margin-bottom: 1rem;">
                     <h2 class="page-title" style="font-size: 1.25rem;">Alert Events</h2>
-                    <div class="actions">
-                        <select id="event-status-filter" class="form-select" style="width: auto; min-width: 190px;">
-                            <option value="active" selected>Active (Firing &amp; Ack)</option>
-                            <option value="firing">Firing</option>
-                            <option value="acknowledged">Acknowledged</option>
-                            <option value="resolved">Resolved (last 7d)</option>
-                            <option value="">All Statuses</option>
-                        </select>
-                        ${isAdmin ? '<button type="button" class="btn btn-secondary btn-sm" id="clear-resolved-btn">Clear Resolved</button>' : ''}
-                    </div>
+                    <select id="event-status-filter" class="form-select" style="width: auto; min-width: 170px;">
+                        <option value="active" selected>Active</option>
+                        <option value="resolved">Resolved (last 7d)</option>
+                        <option value="">All Statuses</option>
+                    </select>
                 </div>
                 <div id="events-container"><div class="loading">Loading alert events...</div></div>
             </section>
@@ -57,28 +52,6 @@ export async function alertsView() {
         statusFilter = e.target.value;
         loadEvents();
     });
-
-    const clearResolvedBtn = container.querySelector('#clear-resolved-btn');
-    if (clearResolvedBtn) {
-        clearResolvedBtn.addEventListener('click', async () => {
-            if (!confirm('Clear all resolved alert events for this organization? Active alerts will not be affected.')) {
-                return;
-            }
-            clearResolvedBtn.disabled = true;
-            clearResolvedBtn.textContent = 'Clearing...';
-            try {
-                const res = await api.clearResolvedAlerts();
-                const count = res?.deleted ?? 0;
-                noticeEl.innerHTML = `<div class="form-success">Cleared ${count} resolved alert event${count === 1 ? '' : 's'}.</div>`;
-                await loadEvents();
-            } catch (err) {
-                noticeEl.innerHTML = `<div class="form-error">${escapeHtml(err.message)}</div>`;
-            } finally {
-                clearResolvedBtn.disabled = false;
-                clearResolvedBtn.textContent = 'Clear Resolved';
-            }
-        });
-    }
 
     const evalBtn = container.querySelector('#eval-alerts-btn');
     if (evalBtn) {

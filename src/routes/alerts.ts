@@ -208,16 +208,6 @@ alertRoutes.get('/events', async (c) => {
   return c.json(results.map(mapAlertEvent), 200);
 });
 
-alertRoutes.delete('/events', requireRole('org_admin'), async (c) => {
-  const orgId = organizationIdOf(c.get('user'));
-  const res = await c.env.DB.prepare(
-    `DELETE FROM alert_events WHERE organization_id = ? AND status = 'resolved'`
-  )
-    .bind(orgId)
-    .run();
-  return c.json({ deleted: res.meta.changes ?? 0 }, 200);
-});
-
 alertRoutes.post('/events/:id/acknowledge', requireRole('org_admin'), async (c) => {
   const id = c.req.param('id');
   if (!isValidUUID(id)) return c.json({ error: 'invalid alert event ID' }, 400);

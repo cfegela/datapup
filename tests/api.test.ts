@@ -381,7 +381,7 @@ describe('Datapup Multi-Tenant Auth, RBAC & Crypto', () => {
     expect(sq?.app_id).toBe(appB);
   });
 
-  it('filters active alert events and clears resolved events without touching open alerts', async () => {
+  it('filters active alert events to firing and acknowledged only', async () => {
     const org = await registerOrg('Alerts Cleanup Org');
     const now = new Date().toISOString();
     const acctId = crypto.randomUUID();
@@ -418,14 +418,8 @@ describe('Datapup Multi-Tenant Auth, RBAC & Crypto', () => {
     expect(activeRes.status).toBe(200);
     expect(activeRes.body.map((e) => e.id).sort()).toEqual([ackId, firingId].sort());
 
-    const clearRes = await call<{ deleted: number }>('/alerts/events', {
-      token: org.token,
-      method: 'DELETE',
-    });
-    expect(clearRes.status).toBe(200);
-    expect(clearRes.body.deleted).toBe(1);
-
-    const remaining = await call<Array<{ id: string }>>('/alerts/events', { token: org.token });
-    expect(remaining.body.map((e) => e.id).sort()).toEqual([ackId, firingId].sort());
+    const resolvedRes = await call<Array<{ id: string }>>('/alerts/events?status=resolved', { token: org.token });
+    expect(resolvedRes.status).toBe(200);
+    expect(resolvedRes.body.map((e) => e.id)).toEqual([resolvedId]);
   });
 });
